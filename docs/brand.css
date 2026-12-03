@@ -35,8 +35,8 @@
     --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.11);
 }
 
-/* Dark mode — system preference */
-@media (prefers-color-scheme: dark) {
+/* Dark mode — system preference (screen only; print always uses light) */
+@media screen and (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
         --color-bg:           #0b1017;
         --color-surface:      #111820;
@@ -54,21 +54,23 @@
     }
 }
 
-/* Dark mode — manual override */
-[data-theme="dark"] {
-    --color-bg:           #0b1017;
-    --color-surface:      #111820;
-    --color-text:         #e4e9ed;
-    --color-text-muted:   #8494a0;
-    --color-border:       #1e2a35;
-    --color-accent:       #38b8cc;
-    --color-accent-hover: #4cc8dc;
-    --color-highlight:       #f0a030;
-    --color-highlight-hover: #ffb44a;
-    --color-nav-bg:       #080d12;
-    --color-nav-text:     #dce3e8;
-    --shadow:             0 1px 3px rgba(0, 0, 0, 0.4);
-    --shadow-md:          0 4px 12px rgba(0, 0, 0, 0.5);
+/* Dark mode — manual override (screen only) */
+@media screen {
+    [data-theme="dark"] {
+        --color-bg:           #0b1017;
+        --color-surface:      #111820;
+        --color-text:         #e4e9ed;
+        --color-text-muted:   #8494a0;
+        --color-border:       #1e2a35;
+        --color-accent:       #38b8cc;
+        --color-accent-hover: #4cc8dc;
+        --color-highlight:       #f0a030;
+        --color-highlight-hover: #ffb44a;
+        --color-nav-bg:       #080d12;
+        --color-nav-text:     #dce3e8;
+        --shadow:             0 1px 3px rgba(0, 0, 0, 0.4);
+        --shadow-md:          0 4px 12px rgba(0, 0, 0, 0.5);
+    }
 }
 
 /* Light mode — explicit override */

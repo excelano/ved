@@ -1,5 +1,5 @@
 /* ============================================================
-   AXE v0.4.0
+   AXE v1.9.0
    Semantic-first. Classless defaults.
    Write plain HTML. It looks good.
 
@@ -11,7 +11,23 @@
    calendar.css / calendar.js. Audit a deployment with
    `curl <site>/axe/axe.css | head`, or read --axe-version in devtools. */
 :root {
-    --axe-version: "0.4.0";
+    --axe-version: "1.9.0";
+
+    /* Stacking scale. Structural, not brand: a shared ladder so a sticky
+       bar, a popover, and a modal layer predictably across components (e.g.
+       an embedded calendar's popover clears the viewer's sticky toolbar). */
+    --z-sticky:  100;
+    --z-popover: 200;
+    --z-modal:   300;
+
+    /* Default glyphs drawn on a bare .theme-toggle (see the rules below). The
+       icon shows the *current* theme: a sun in light, a moon in dark. Both are
+       monochrome dingbats so they inherit currentColor. The trailing \FE0E is a
+       text-presentation variation selector: without it U+2600 defaults to a
+       color emoji sun on iOS/Android/some Chromium builds. A site can swap them
+       by redefining these two properties in its brand.css/style.css. */
+    --theme-toggle-icon-light: "\2600\FE0E";   /* ☀ */
+    --theme-toggle-icon-dark:  "\263E\FE0E";   /* ☾ */
 }
 
 
@@ -80,15 +96,13 @@ nav ul li a {
     padding: 0.4rem 0.875rem;
     border-radius: var(--radius);
     font-size: 0.9rem;
-    opacity: 0.88;
-    transition: background 0.15s, opacity 0.15s;
+    transition: background 0.15s;
 }
 
 nav ul li a:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: color-mix(in srgb, var(--color-nav-text) 12%, transparent);
     color: var(--color-nav-text);
     text-decoration: none;
-    opacity: 1;
 }
 
 
@@ -194,7 +208,10 @@ p:last-child { margin-bottom: 0; }
 
 a {
     color: var(--color-accent);
-    text-decoration: none;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+    text-underline-offset: 0.18em;
 }
 
 a:hover {
@@ -513,6 +530,72 @@ button:hover, input[type="submit"]:hover, input[type="reset"]:hover {
     background: var(--color-accent-hover);
 }
 
+/* Ghost / secondary button. The bare <button> is a solid accent primary; add
+   .ghost for a neutral, surface-colored button that takes the accent only on
+   hover. Self-contained (it doesn't lean on the button base), so it reads
+   correctly on a <button> or an <a>, and its hover holds the surface fill —
+   the one place that re-asserts against the primary button:hover accent. */
+.ghost {
+    background: var(--color-surface);
+    color: var(--color-text);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.ghost:hover {
+    background: var(--color-surface);
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+    text-decoration: none;
+}
+
+
+/* --- Surfaces, labels, tags ------------------------------- */
+
+/* Elevated surface for popovers, dropdowns, and detail cards. Add positioning
+   and size at the call site. */
+.panel {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-md);
+}
+
+/* Overline / eyebrow: a small monospace, uppercase, muted label. */
+.eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--color-text-muted);
+}
+
+/* Tag / status pill. Outlined and muted by default; override background and
+   color for a filled variant. */
+.tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 0.1rem 0.45rem;
+    color: var(--color-text-muted);
+    background: none;
+    border: 1px solid var(--color-border);
+    border-radius: calc(var(--radius) * 0.6);
+}
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
 
 /* --- Footer ----------------------------------------------- */
 
@@ -542,8 +625,33 @@ footer {
 }
 
 .theme-toggle:hover {
+    background: none;    /* re-assert: the generic button:hover would otherwise fill it accent */
     border-color: var(--color-accent);
     color: var(--color-accent);
+}
+
+/* Default sun/moon glyph, so a bare <button class="theme-toggle"></button>
+   shows a working icon with no inner markup. Scoped to :empty so a consumer
+   who puts their own content (a label, an emoji, a <span>) in the button keeps
+   it untouched — purely additive. The icon tracks the *resolved* theme the same
+   two ways default.css resolves dark, so it agrees with the painted theme even
+   before theme.js runs or with JS disabled: the explicit [data-theme="dark"]
+   attribute, and the OS preference when no light choice overrides it. Note
+   :empty means literally no child nodes — the button must be written with
+   nothing, not even whitespace, between the tags. The button still needs an
+   aria-label; this ::before is decorative. */
+.theme-toggle:empty::before {
+    content: var(--theme-toggle-icon-light);
+}
+
+[data-theme="dark"] .theme-toggle:empty::before {
+    content: var(--theme-toggle-icon-dark);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .theme-toggle:empty::before {
+        content: var(--theme-toggle-icon-dark);
+    }
 }
 
 /* In the nav, the toggle uses the nav palette, not the body palette. */
@@ -553,7 +661,7 @@ nav .theme-toggle {
 }
 
 nav .theme-toggle:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: color-mix(in srgb, var(--color-nav-text) 12%, transparent);
     color: var(--color-nav-text);
     border-color: var(--color-nav-text);
 }
@@ -587,4 +695,64 @@ nav .theme-toggle:hover {
 article table {
     display: block;
     overflow-x: auto;
+}
+
+
+/* --- Print ------------------------------------------------ */
+
+@media screen {
+    .print-only { display: none; }
+}
+
+@media print {
+    @page { margin: 2cm 1.8cm; }
+
+    :root { color-scheme: light; }
+    body { background: none; }
+
+    nav:not(main nav), .no-print,
+    button, input[type="submit"], input[type="reset"] { display: none !important; }
+
+    main, article {
+        max-width: none;
+        margin: 0;
+        padding: 0;
+        background: none;
+        box-shadow: none;
+        border: none;
+    }
+
+    .grid { display: block; }
+    .grid > article, .grid > a {
+        box-shadow: none;
+        break-inside: avoid;
+        margin-bottom: 1rem;
+    }
+
+    h1, h2, h3, h4, h5, h6 { break-after: avoid; break-inside: avoid; }
+    /* A heading claims room for the start of what follows it, so it can't end a page. */
+    :is(h1, h2, h3, h4, h5, h6)::after {
+        content: "";
+        display: block;
+        height: 4rem;
+        margin-bottom: -4rem;
+    }
+    address, figure, pre, blockquote, aside, details, .panel, tr { break-inside: avoid; }
+    thead { break-after: avoid; }
+    p, li { orphans: 3; widows: 3; }
+
+    article table { display: table; overflow: visible; }
+    th, td { padding: 0.4rem 0.5rem; }
+    pre { white-space: pre-wrap; }
+    svg, canvas { max-width: 100%; height: auto; }
+
+    /* Paper can't be clicked, so every disclosure prints expanded. */
+    details { padding-bottom: 1rem; }
+    details::details-content { content-visibility: visible; }
+    summary::before { content: none; }
+
+    mark, th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+    .page-break { break-before: page; }
+    .print-urls a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.85em; }
 }
