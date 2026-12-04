@@ -1,4 +1,4 @@
-# ved — the verbose ed
+# ved: the verbose ed
 
 A verbose clone of [ed](https://www.gnu.org/software/ed/), the original Unix line editor, written in pure-stdlib Rust. ved adds friendly error messages, command confirmations, long-form command aliases, and a built-in help reference while preserving close compatibility so most scripts written for real ed run against ved unchanged.
 
@@ -133,7 +133,7 @@ Addresses specify which lines a command operates on. Most commands default to th
 | `/re/` | Next line matching `re`, searching forward (wraps at the end) |
 | `?re?` | Next line matching `re`, searching backward (wraps at the start) |
 
-A search address's closing delimiter can be omitted if the pattern runs to the end of the line, matching ed: `/re` alone (no command letter after it) searches and prints, the same as `5` alone jumps to line 5 and prints it. Compound offsets like `$-5` or `5-3` are not supported — write them as two commands (`$`, then `-5`) instead.
+A search address's closing delimiter can be omitted if the pattern runs to the end of the line, matching ed: `/re` alone (no command letter after it) searches and prints, the same as `5` alone jumps to line 5 and prints it. Compound offsets like `$-5` or `5-3` are not supported. Write them as two commands (`$`, then `-5`) instead.
 
 ## Regular expressions
 
@@ -157,21 +157,21 @@ In replacement strings: `&` expands to the whole match, `\1`-`\9` expand to capt
 
 ed was the original Unix `$EDITOR`, and because ved follows ed's interface it
 serves the same role: it takes the file as an argument, writes your changes back
-when you `w`, and exits zero on `q`. That is exactly the contract `git`,
+when you `w`, and exits zero on `q`. That is the contract `git`,
 `crontab -e`, and `sudoedit` expect, so ved slots straight in:
 
 ```sh
 export EDITOR=ved
 ```
 
-`EDITOR` names the line-editor slot, which is where ved belongs — tools reach for
+`EDITOR` names the line-editor slot, which is where ved belongs: tools reach for
 it as the fallback when no full-screen editor is set. As with ed, ved opens to a
 silent prompt rather than printing the file, so `,p` is the first thing to type
 when git hands you a commit-message template: it prints the buffer, you edit it
 with the usual ed commands, then `w` and `q`. Quitting without writing leaves the
 file untouched, and git declines the empty commit.
 
-For the `VISUAL` slot — the interactive, cursor-driven editor — [nved](https://github.com/excelano/nved)
+For the `VISUAL` slot (the interactive, cursor-driven editor), [nved](https://github.com/excelano/nved)
 is the companion: a descendant of ved that edits the printed block in place
 without taking over the screen or disturbing your scrollback.
 
@@ -183,7 +183,7 @@ Pure-stdlib Rust, one module per concern. Zero dependencies, no external crates,
 
 These limitations are inherited from ed and intentional, since changing them would make ved not-an-ed-clone:
 
-- **Newline-only record model.** Lines are delimited by `\n`. A `\r` before the `\n` is the last character of the line, as in ed, so a file with CRLF endings is written back with them, and `l` shows the `\r` as `\015`. The ASCII information separators (RS, GS, FS, US) used in some text formats as record separators do *not* create addressable lines — a file using RS to separate records but no newlines loads as a single ved line. Use `l` to make embedded separators visible within a line.
+- **Newline-only record model.** Lines are delimited by `\n`. A `\r` before the `\n` is the last character of the line, as in ed, so a file with CRLF endings is written back with them, and `l` shows the `\r` as `\015`. The ASCII information separators (RS, GS, FS, US) used in some text formats as record separators do *not* create addressable lines: a file using RS to separate records but no newlines loads as a single ved line. Use `l` to make embedded separators visible within a line.
 - **UTF-8 only.** Files are read via `std::fs::read_to_string`, which rejects invalid UTF-8. ved is a text editor, not a binary editor. UTF-8 text with multi-byte characters works; arbitrary binary does not. If a file carries a UTF-16 BOM or looks like UTF-7 (the `+ACI-` escape from Scoutbook exports), ved prints a warning with the `iconv` command needed to convert it. A UTF-16 file does not load. A file with the UTF-7 marker is valid UTF-8 and loads and saves as it is, because ved cannot tell a UTF-7 export from UTF-8 text that happens to contain `+ACI-`.
 
 ## License
