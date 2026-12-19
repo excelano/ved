@@ -26,6 +26,7 @@ priority = "optional"
 depends = "libc6, libgcc-s1"
 assets = [
     ["target/release/ved", "usr/bin/", "755"],
+    ["ved.1", "usr/share/man/man1/ved.1", "644"],
     ["README.md", "usr/share/doc/ved/README.md", "644"],
     ["LICENSE", "usr/share/doc/ved/copyright", "644"],
 ]

@@ -1,0 +1,187 @@
+.TH VED 1 "2026-12-19" "ved" "User Commands"
+.SH NAME
+ved \- line-oriented text editor with explanatory messages
+.SH SYNOPSIS
+.B ved
+.RB [ \-s ]
+.RB [ \-p
+.IR string ]
+.RI [ file ]
+.br
+.B ved
+.B \-\-help
+.br
+.B ved
+.B \-\-version
+.SH DESCRIPTION
+.B ved
+reads editing commands from standard input, one per line.
+A file supplied on the command line is loaded into the buffer.
+If the file does not exist, it is created only when written.
+With no file, the buffer starts empty.
+Editing changes the buffer, not the file on disk, until a write command
+succeeds.
+.SH OPTIONS
+.TP
+.BR \-p ", " \-\-prompt " " \fIstring\fP
+Set the prompt shown before each command, but not while entering text.
+There is no prompt by default.
+.TP
+.BR \-s ", " \-\-script
+Suppress byte counts and confirmations, but not requested output or errors.
+An explicitly configured prompt is still shown.
+.TP
+.BR \-h ", " \-\-help
+Show command-line usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH ADDRESSES
+An address selects a line; a comma between two addresses selects an
+inclusive range.
+Most commands default to the current line.
+Use a line number,
+.B .
+for the current line,
+.B $
+for the last line, or
+.B +N
+or
+.B \-N
+for an offset from the current line.
+.B ,
+selects the whole buffer and
+.B ;
+selects from the current line to the end.
+.B /pattern/
+searches forward and
+.B ?pattern?
+searches backward, wrapping at the end or beginning of the buffer.
+.SH COMMANDS
+.TP
+.BR a ", " i ", " c
+Append, insert, or replace text.
+End text entry with a line containing only a period.
+.TP
+.BR p ", " n ", " l
+Print the selected lines, optionally with line numbers
+.RB ( n )
+or with non-printing characters escaped
+.RB ( l ).
+.TP
+.BR d ", " j ", " m ", " t
+Delete or join lines, or move or copy lines after a destination address.
+.TP
+.B s/pattern/replacement/
+Replace the first match on each selected line.
+Add
+.B g
+after the final delimiter to replace all matches on those lines.
+.TP
+.BR g/pattern/command " and " v/pattern/command
+Run a command on lines that match or do not match the pattern, respectively.
+Use commands such as
+.B p
+or
+.BR s .
+Do not use
+.BR a ", " i ", or " c
+inside these commands; they do not read the subsequent text lines.
+In particular,
+.B c
+can delete lines without inserting the replacement text.
+.TP
+.BR "w " \fI[file]\fP ", " "wq " \fI[file]\fP
+Write the selected lines (the whole buffer by default).
+.B wq
+then quits.
+If the filename is omitted, use the remembered filename.
+.TP
+.BR "e " \fI[file]\fP ", " "E " \fI[file]\fP ", " "r " \fI[file]\fP
+Replace the buffer with a file using
+.B e
+or
+.BR E ,
+or read a file into the buffer using
+.BR r .
+.B e
+warns before discarding unsaved changes;
+.B E
+discards them immediately.
+.TP
+.BR q ", " Q
+Quit.
+If the buffer was modified, the first
+.B q
+warns and leaves the editor open; repeat it to quit without saving.
+.B Q
+quits without warning.
+.TP
+.BR help ", " H
+Show the command reference.
+.SH STANDARDS CONFORMANCE
+.B ved
+supports a subset of POSIX
+.B ed
+and is not a fully conforming implementation.
+.IP \(bu 2
+Errors include an explanation by default. The
+.B H
+command shows the complete reference rather than toggling error
+explanations. Long command names such as
+.B append
+and
+.B quit
+are extensions.
+.IP \(bu 2
+The POSIX commands for undo
+.RB ( u ),
+setting marks
+.RB ( k ),
+showing or changing the remembered filename
+.RB ( f ),
+toggling the prompt
+.RB ( P ),
+explaining the last error
+.RB ( h ),
+interactive global editing
+.RB ( G " and " V ),
+printing a line number with
+.BR = ,
+and shell escapes
+.RB ( ! )
+are not implemented.
+.IP \(bu 2
+Mark addresses and compound addresses such as
+.B $\-1
+are not supported.
+The basic regular expression engine does not implement POSIX named
+character classes such as
+.B [[:alpha:]]
+or interval expressions such as
+.BR \e{2\e} .
+.IP \(bu 2
+Writing to an explicitly named file makes that file the remembered
+filename, even if another filename was already remembered.
+Input files must be UTF-8.
+.SH EXIT STATUS
+.TP
+.B 0
+Completed without an error, or printed help or version information.
+.TP
+.B 1
+An editing or I/O error occurred, including a warning about unsaved
+changes. The final status remains nonzero even if later commands succeed.
+.TP
+.B 2
+Invalid command-line options.
+.SH EXAMPLES
+Print the first line of
+.I notes.txt
+without printing its byte count:
+.PP
+.nf
+printf \(aq1p\enq\en\(aq | ved \-s notes.txt
+.fi
+.SH SEE ALSO
+.BR ed (1)
