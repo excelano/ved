@@ -49,6 +49,9 @@ pub struct Buffer {
     // Last substitute's parsed pattern, replacement, and global
     // flag. Bare `s` reuses these. None until the first s/.../.../.
     last_subst: Option<Substitution>,
+    // The last pattern an address, `s`, `g` or `v` used, which an empty
+    // pattern stands for.
+    last_pattern: Option<Vec<u8>>,
 }
 
 impl Buffer {
@@ -60,6 +63,7 @@ impl Buffer {
             modified: false,
             filename: None,
             last_subst: None,
+            last_pattern: None,
         }
     }
 
@@ -141,6 +145,27 @@ impl Buffer {
 
     pub fn set_last_subst(&mut self, subst: Substitution) {
         self.last_subst = Some(subst);
+    }
+
+    /// The pattern to match with: `pattern` itself, which becomes the
+    /// last one used, or the last one used if `pattern` is empty.
+    pub fn recall_pattern(&mut self, pattern: &[u8]) -> Result<Vec<u8>, String> {
+        if !pattern.is_empty() {
+            self.last_pattern = Some(pattern.to_vec());
+        }
+        self.last_pattern
+            .clone()
+            .ok_or_else(|| "no previous pattern".to_string())
+    }
+
+    /// Take the lines and filename of a newly loaded buffer. The last
+    /// pattern and substitute belong to the session and stay.
+    pub fn replace_contents(&mut self, loaded: Buffer) {
+        *self = Buffer {
+            last_subst: self.last_subst.take(),
+            last_pattern: self.last_pattern.take(),
+            ..loaded
+        };
     }
 
     /// Delete lines from `start` to `end` (1-indexed, inclusive).

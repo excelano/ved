@@ -18,6 +18,7 @@
 //   .,+5      from current to current+5
 //   /foo/     next line matching foo, searching forward with wraparound
 //   ?foo?     next line matching foo, searching backward with wraparound
+//   // or ??  the same searches with the last pattern used
 //
 // Any address can be followed by offsets, which add up: $-5, 5-3, /foo/+1,
 // 1+2-1. A bare + or - is one line, and a number with no sign is added,
@@ -120,14 +121,14 @@ impl Spec {
 
     /// Resolve with current-line as the default for an omitted
     /// spec. Used by `p`, `n`, and most other commands.
-    pub fn resolve(&self, buf: &Buffer) -> Result<Range, String> {
+    pub fn resolve(&self, buf: &mut Buffer) -> Result<Range, String> {
         self.resolve_with(buf, (Base::Current.into(), Base::Current.into()))
     }
 
     /// The line `a` appends after and `i` inserts before: the last
     /// address given, or the current line. 0 is allowed, meaning before
     /// the first line, and so is an empty buffer, whose current line is 0.
-    pub fn resolve_target(&self, buf: &Buffer) -> Result<usize, String> {
+    pub fn resolve_target(&self, buf: &mut Buffer) -> Result<usize, String> {
         let (first, last) = match (&self.start, &self.end) {
             (None, None) => return Ok(buf.current()),
             (Some(s), None) => (s, s),
@@ -144,14 +145,14 @@ impl Spec {
     /// Resolve with the whole buffer (`1,$`) as the default for an
     /// omitted spec. Used by `w` — typing `w foo.txt` with no
     /// address writes the entire buffer, not just the current line.
-    pub fn resolve_or_whole(&self, buf: &Buffer) -> Result<Range, String> {
+    pub fn resolve_or_whole(&self, buf: &mut Buffer) -> Result<Range, String> {
         self.resolve_with(buf, (Base::Number(1).into(), Base::Last.into()))
     }
 
     /// Resolve with `.,.+1` as the default for an omitted spec.
     /// Used by `j` (join) — bare `j` joins the current line with
     /// the next one, matching ed.
-    pub fn resolve_or_pair_with_next(&self, buf: &Buffer) -> Result<Range, String> {
+    pub fn resolve_or_pair_with_next(&self, buf: &mut Buffer) -> Result<Range, String> {
         let next = Address {
             base: Base::Current,
             offset: 1,
@@ -159,7 +160,7 @@ impl Spec {
         self.resolve_with(buf, (Base::Current.into(), next))
     }
 
-    fn resolve_with(&self, buf: &Buffer, default: (Address, Address)) -> Result<Range, String> {
+    fn resolve_with(&self, buf: &mut Buffer, default: (Address, Address)) -> Result<Range, String> {
         if buf.is_empty() {
             return Err("invalid address".to_string());
         }
@@ -189,7 +190,7 @@ impl Spec {
 /// because `m`/`t` write *after* the destination — dest 0 means
 /// "place at the top of the buffer". Returns the resolved line
 /// number and the remaining input after the address.
-pub fn parse_dest<'a>(input: &'a str, buf: &Buffer) -> Result<(usize, &'a str), String> {
+pub fn parse_dest<'a>(input: &'a str, buf: &mut Buffer) -> Result<(usize, &'a str), String> {
     let input = input.trim_start();
     let (spec, rest) = Spec::parse(input)?;
     if spec.end.is_some() {
@@ -312,7 +313,7 @@ fn take_digits(s: &str) -> (&str, &str) {
     s.split_at(end)
 }
 
-fn resolve_one(addr: &Address, buf: &Buffer) -> Result<usize, String> {
+fn resolve_one(addr: &Address, buf: &mut Buffer) -> Result<usize, String> {
     let base = match &addr.base {
         Base::Number(n) => *n,
         Base::First => 1.min(buf.len()),
@@ -328,11 +329,11 @@ fn resolve_one(addr: &Address, buf: &Buffer) -> Result<usize, String> {
 /// current line and wrapping at the buffer ends. Matches ed: on an
 /// empty buffer, or if no line (including the current one, checked
 /// last on wraparound) matches, this errors.
-fn search(pattern: &[u8], forward: bool, buf: &Buffer) -> Result<usize, String> {
+fn search(pattern: &[u8], forward: bool, buf: &mut Buffer) -> Result<usize, String> {
     if buf.is_empty() {
         return Err("invalid address".to_string());
     }
-    let re = bre::Regex::compile(pattern);
+    let re = bre::Regex::compile(&buf.recall_pattern(pattern)?);
     let len = buf.len();
     let mut n = buf.current();
     for _ in 0..len {

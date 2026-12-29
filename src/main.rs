@@ -454,12 +454,15 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
         return Action::Error("cannot use a, i, or c inside g or v".to_string());
     }
 
-    // Compile the regex.
-    let re = bre::Regex::compile(pattern);
-
-    // Resolve the address range (default: whole buffer).
+    // Resolve the address range (default: whole buffer). An address can
+    // search, so it comes before an empty pattern recalls the last one.
     let range = match spec.resolve_or_whole(buf) {
         Ok(r) => r,
+        Err(e) => return Action::Error(e),
+    };
+
+    let re = match buf.recall_pattern(pattern) {
+        Ok(p) => bre::Regex::compile(&p),
         Err(e) => return Action::Error(e),
     };
 
@@ -552,7 +555,8 @@ ved commands (addresses shown in brackets are optional):
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),
            /re/ (next matching line), ?re? (previous matching line)
            Any address can take offsets: $-5, /re/+1
-Regex: . (any char), * (zero or more), ^ $ (anchors), [abc] [^abc] [a-z] (classes)
+Regex: an empty one repeats the last one used, as in s//new/
+       . (any char), * (zero or more), ^ $ (anchors), [abc] [^abc] [a-z] (classes)
        \\(...\\) (capture group), \\1-\\9 (backreference)
 Replacement: & (whole match), \\1-\\9 (group), \\& (literal &)"
             .to_string(),
@@ -792,7 +796,7 @@ fn run_edit(buf: &mut Buffer, args: &str) -> Action {
         Ok(LoadOutcome::NewFile) => Action::Confirm(format!("{filename}: new file")),
         Err(e) => return Action::Error(e),
     };
-    *buf = fresh;
+    buf.replace_contents(fresh);
     action
 }
 
@@ -854,7 +858,11 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
 
     let (subst, mode) = if args.is_empty() {
         match buf.last_subst() {
-            Some(last) => (last.clone(), None),
+            Some(last) => {
+                let last = last.clone();
+                let _ = buf.recall_pattern(&last.pattern);
+                (last, None)
+            }
             None => return Action::Error("no previous substitute".to_string()),
         }
     } else {
@@ -883,8 +891,12 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             Ok(s) => s,
             Err(e) => return Action::Error(e),
         };
+        let pattern = match buf.recall_pattern(pattern) {
+            Ok(p) => p,
+            Err(e) => return Action::Error(e),
+        };
         let subst = Substitution {
-            pattern: pattern.to_vec(),
+            pattern,
             replacement,
             nth,
             global,
@@ -2381,6 +2393,80 @@ mod tests {
         buf.replace_line(1, "one two three".to_string());
         let _ = dispatch("s", &mut buf);
         assert_eq!(buf.line(1), Some("one TWO three"));
+    }
+
+    // ── the empty pattern reuses the last one ─────────────────
+
+    #[test]
+    fn an_empty_pattern_reuses_the_last_one() {
+        // Each case: commands, and the buffer they leave. Expected
+        // values are GNU ed's.
+        for (cmds, lines) in [
+            (&["/foo/", "s//X/"][..], ["a1", "X", "b3", "foo6"]),
+            (&["1", "/foo/s//X/"], ["a1", "X", "b3", "foo6"]),
+            (&["g/foo/s//X/"], ["a1", "X", "b3", "X6"]),
+            (&["2s/foo/Y/", "4s//Z/"], ["a1", "Y", "b3", "Z6"]),
+            (&["2s/foo/Y/", "/b3/", "s//Z/"], ["a1", "Y", "Z", "foo6"]),
+            (&["g/foo/p", "v//d"], ["foo", "foo6", "", ""]),
+            (&["1", "/foo/,$g//d"], ["a1", "b3", "", ""]),
+            (&["1", "/foo/", "//s/$/!/"], ["a1", "foo", "b3", "foo6!"]),
+            (&["1", "/foo/", "??s/$/!/"], ["a1", "foo", "b3", "foo6!"]),
+        ] {
+            let mut buf = buf_with(&["a1", "foo", "b3", "foo6"]);
+            for cmd in cmds {
+                assert!(
+                    !matches!(dispatch(cmd, &mut buf), Action::Error(_)),
+                    "{cmds:?}: {cmd}"
+                );
+            }
+            let expected: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+            assert_eq!(lines_of(&buf), expected, "{cmds:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_pattern_with_no_last_one_is_an_error() {
+        for cmd in ["s//X/", "//", "??", "g//p", "v//d"] {
+            let mut buf = buf_with(&["a", "b"]);
+            assert!(
+                matches!(dispatch(cmd, &mut buf), Action::Error(msg) if msg == "no previous pattern"),
+                "{cmd}"
+            );
+            assert_eq!(lines_of(&buf), ["a", "b"], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_did_not_match_is_still_the_last_one() {
+        let mut buf = buf_with(&["foo", "bar"]);
+        let _ = dispatch("/foo/", &mut buf);
+        let _ = dispatch("/zip/", &mut buf);
+        assert!(matches!(dispatch("1s//X/", &mut buf), Action::Error(msg) if msg == "no match"));
+        assert_eq!(lines_of(&buf), ["foo", "bar"]);
+    }
+
+    #[test]
+    fn bare_s_repeats_a_substitute_made_with_the_empty_pattern() {
+        let mut buf = buf_with(&["foo", "foo", "bar"]);
+        let _ = dispatch("1s/foo/X/", &mut buf);
+        let _ = dispatch("2s//Y/", &mut buf);
+        let _ = dispatch("/bar/", &mut buf);
+        buf.replace_line(1, "foo".to_string());
+        let _ = dispatch("1s", &mut buf);
+        assert_eq!(buf.line(1), Some("Y"));
+    }
+
+    #[test]
+    fn edit_keeps_the_last_pattern_and_substitute() {
+        let path = temp_path("edit_keeps_pattern");
+        std::fs::write(&path, "foo\nfoo\n").unwrap();
+        let mut buf = buf_with(&["foo"]);
+        let _ = dispatch("s/foo/X/", &mut buf);
+        let _ = dispatch(&format!("E {}", path.display()), &mut buf);
+        let _ = dispatch("1s//Y/", &mut buf);
+        let _ = dispatch("2s", &mut buf);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(lines_of(&buf), ["Y", "Y"]);
     }
 
     // ── address offsets ──────────────────────────────────────

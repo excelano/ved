@@ -155,6 +155,8 @@ ved implements the core of POSIX Basic Regular Expressions (BRE) with its own en
 | `\1` ... `\9` | Backreference to captured group |
 | `\0NN` | Octal byte literal (3-digit, leading zero, range `\000`-`\077`) |
 
+An empty pattern stands for the last one used in an address, `s`, `g` or `v`: after `/foo/`, `s//bar/` replaces `foo`.
+
 In replacement strings: `&` expands to the whole match, `\1`-`\9` expand to captured groups, `\&` is a literal ampersand, `\0NN` inserts the corresponding byte. The leading-zero requirement keeps `\1`-`\9` reserved for backreferences; `\037` is the ASCII unit separator, `\011` is tab, `\033` is escape.
 
 ## As your default editor
