@@ -117,6 +117,9 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `Q` | | Quit unconditionally |
 | `H` | `help` | Print the command reference |
 
+The global commands `g` and `v` reject `a`, `i`, `c` and their long names
+because they cannot read text input. The buffer stays unchanged.
+
 ## Addresses
 
 Addresses specify which lines a command operates on. Most commands default to the current line (`.`).

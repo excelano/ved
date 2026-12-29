@@ -84,12 +84,13 @@ Use commands such as
 .B p
 or
 .BR s .
-Do not use
-.BR a ", " i ", or " c
-inside these commands; they do not read the subsequent text lines.
-In particular,
-.B c
-can delete lines without inserting the replacement text.
+The text input commands
+.BR a ", " i ", and " c
+and their long names are not supported inside
+.B g
+or
+.BR v .
+They report an error and leave the buffer unchanged.
 .TP
 .BR "w " \fI[file]\fP ", " "wq " \fI[file]\fP
 Write the selected lines (the whole buffer by default).

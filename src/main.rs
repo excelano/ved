@@ -448,6 +448,12 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     let cmd = cmd.trim_start();
     let cmd = if cmd.is_empty() { "p" } else { cmd };
 
+    // A global command has no input loop. Reject it before moving dot
+    // or letting change delete the addressed lines.
+    if let Ok((_, "a" | "append" | "i" | "insert" | "c" | "change")) = Spec::parse(cmd) {
+        return Action::Error("cannot use a, i, or c inside g or v".to_string());
+    }
+
     // Compile the regex.
     let re = bre::Regex::compile(pattern);
 
@@ -533,6 +539,7 @@ ved commands (addresses shown in brackets are optional):
   [.,.]s                Repeat the last substitute (pattern, replacement, flags)
   [1,$]g/re/cmd         Global: run cmd on lines matching regex
   [1,$]v/re/cmd         Inverse global: run cmd on lines NOT matching regex
+                        Neither accepts a, i, or c (text input).
   [1,$]w, write [file]  Write the addressed lines to file
   [1,$]wq [file]        Write, then quit
   [$]r, read [file]     Read file in after the addressed line
@@ -1473,6 +1480,27 @@ mod tests {
         let mut buf = buf_with(&["a1", "a2"]);
         dispatch("g/a/t0", &mut buf);
         assert_eq!(lines_of(&buf), ["a2", "a1", "a1", "a2"]);
+    }
+
+    #[test]
+    fn global_rejects_input_commands_before_touching_the_buffer() {
+        for prefix in ["g/b/", "v/b/"] {
+            for command in ["a", "insert", "c", "0append", ".i", "1,$change"] {
+                let mut buf = buf_with(&["a", "b", "c"]);
+                buf.mark_saved();
+                buf.set_current(3);
+                let cmd = format!("{prefix} {command}");
+                let act = dispatch(&cmd, &mut buf);
+                assert!(
+                    matches!(act, Action::Error(msg) if msg.contains("g or v")),
+                    "{cmd}"
+                );
+                assert_eq!(lines_of(&buf), ["a", "b", "c"], "{cmd}");
+                assert_eq!(buf.current(), 3, "{cmd}");
+                assert!(!buf.is_modified(), "{cmd}");
+                assert_eq!(buf.take_mark(), None, "{cmd}");
+            }
+        }
     }
 
     #[test]

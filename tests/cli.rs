@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Run {
     stdout: String,
@@ -15,11 +16,15 @@ struct Run {
 }
 
 fn run(args: &[&str], content: &str, script: &str) -> Run {
+    // Parallel scripts can start on the same clock tick.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir: PathBuf = std::env::temp_dir().join(format!("ved_cli_{}_{nanos}", std::process::id()));
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("ved_cli_{}_{nanos}_{id}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("f.txt"), content).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ved"))
@@ -52,6 +57,14 @@ fn a_clean_script_exits_zero() {
     let r = run(&[], "one\n", "s/one/two/\nw\nq\n");
     assert_eq!(r.status, 0);
     assert_eq!(r.file, "two\n");
+}
+
+#[test]
+fn global_change_reports_an_error_and_leaves_the_file_intact() {
+    let r = run(&["-s"], "a\nb\nc\n", "g/b/c\n,p\nw\nq\n");
+    assert_eq!(r.status, 1);
+    assert_eq!(r.stdout, "? cannot use a, i, or c inside g or v\na\nb\nc\n");
+    assert_eq!(r.file, "a\nb\nc\n");
 }
 
 #[test]
