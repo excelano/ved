@@ -249,6 +249,9 @@ enum Action {
     /// count. `-s` suppresses these.
     Confirm(String),
     Error(String),
+    /// `s` matched none of its lines: an error, except inside `g` and
+    /// `v`, which go on to the next marked line.
+    NothingSubstituted,
     ExplainLastError,
     ToggleErrorExplanations,
 }
@@ -327,6 +330,13 @@ impl Messages {
 /// follows. Each command knows its own default for an empty spec
 /// (most default to the current line).
 fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
+    match run_command(cmd, buf) {
+        Action::NothingSubstituted => Action::Error("no match".to_string()),
+        action => action,
+    }
+}
+
+fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
     let cmd = cmd.trim_start();
 
     // Bare Enter is shorthand for `+1p` — advance to the next line
@@ -554,11 +564,12 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     }
 
     // Anything else runs once per marked line, with that line current.
-    // The first error stops the loop, as in ed.
+    // The first error stops the loop, as in ed. A substitute that
+    // matches nothing is not an error here.
     let mut results = Vec::new();
     while let Some(n) = buf.take_mark() {
         buf.set_current(n);
-        match dispatch(cmd, buf) {
+        match run_command(cmd, buf) {
             Action::Error(msg) => {
                 buf.clear_marks();
                 results.push(Action::Error(msg));
@@ -1002,7 +1013,7 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
                 None => Action::Error("invalid address".to_string()),
             }
         }
-        None => Action::Error("no match".to_string()),
+        None => Action::NothingSubstituted,
     }
 }
 
@@ -1575,6 +1586,30 @@ mod tests {
                 assert_eq!(buf.take_mark(), None, "{cmd}");
             }
         }
+    }
+
+    #[test]
+    fn global_goes_on_past_lines_a_substitute_does_not_match() {
+        // Expected values are GNU ed's.
+        for (cmd, lines) in [
+            ("g/a/s/b/X/", ["ax", "aX", "c", "aX"]),
+            ("v/c/s/b/X/", ["ax", "aX", "c", "aX"]),
+            ("g/a/s/zip/X/", ["ax", "ab", "c", "ab"]),
+        ] {
+            let mut buf = buf_with(&["ax", "ab", "c", "ab"]);
+            let act = dispatch(cmd, &mut buf);
+            assert!(!matches!(act, Action::Error(_)), "{cmd}");
+            assert_eq!(lines_of(&buf), lines, "{cmd}");
+            assert_eq!(buf.current(), 4, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn global_stops_when_an_address_search_finds_nothing() {
+        let mut buf = buf_with(&["ab", "ab"]);
+        let act = dispatch("g/a//zip/s/b/X/", &mut buf);
+        assert!(matches!(act, Action::Error(msg) if msg == "no match"));
+        assert_eq!(lines_of(&buf), ["ab", "ab"]);
     }
 
     #[test]

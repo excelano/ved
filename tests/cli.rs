@@ -174,3 +174,11 @@ fn h_and_capital_h_work_inside_g() {
     let r = run(&["-s"], "one\n", "zz\ng/one/h\ng/one/H\nyy\nq\n");
     assert_eq!(r.stdout, "? unknown command: zz\nunknown command: zz\n?\n");
 }
+
+#[test]
+fn a_substitute_that_misses_inside_g_does_not_fail_the_script() {
+    let r = run(&["-s"], "ax\nab\n", "g/a/s/b/X/p\nw\nq\n");
+    assert_eq!(r.stdout, "aX\n");
+    assert_eq!(r.file, "ax\naX\n");
+    assert_eq!(r.status, 0);
+}
