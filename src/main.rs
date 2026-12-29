@@ -551,6 +551,7 @@ ved commands (addresses shown in brackets are optional):
 
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),
            /re/ (next matching line), ?re? (previous matching line)
+           Any address can take offsets: $-5, /re/+1
 Regex: . (any char), * (zero or more), ^ $ (anchors), [abc] [^abc] [a-z] (classes)
        \\(...\\) (capture group), \\1-\\9 (backreference)
 Replacement: & (whole match), \\1-\\9 (group), \\& (literal &)"
@@ -1485,7 +1486,7 @@ mod tests {
     #[test]
     fn global_rejects_input_commands_before_touching_the_buffer() {
         for prefix in ["g/b/", "v/b/"] {
-            for command in ["a", "insert", "c", "0append", ".i", "1,$change"] {
+            for command in ["a", "insert", "c", "0append", ".i", "1,$change", "/b/+1c"] {
                 let mut buf = buf_with(&["a", "b", "c"]);
                 buf.mark_saved();
                 buf.set_current(3);
@@ -2380,6 +2381,67 @@ mod tests {
         buf.replace_line(1, "one two three".to_string());
         let _ = dispatch("s", &mut buf);
         assert_eq!(buf.line(1), Some("one TWO three"));
+    }
+
+    // ── address offsets ──────────────────────────────────────
+
+    #[test]
+    fn offsets_apply_to_any_address() {
+        // Each case: command, the current line it leaves, starting from
+        // line 3. Expected values are GNU ed's.
+        for (cmd, line) in [
+            ("$-2p", 4),
+            ("5-3p", 2),
+            ("/bar/+1p", 5),
+            ("?foo?+1p", 3),
+            (".-2p", 1),
+            ("--p", 1),
+            ("+++p", 6),
+            ("-1+2p", 4),
+            ("5-3+1p", 3),
+            ("1-3+4p", 2),
+            ("/bar/2p", 6),
+            ("1 2p", 3),
+            ("+ 2p", 6),
+            ("$ - 1 p", 6),
+            ("1 , 2 p", 2),
+            ("1,3-1p", 2),
+            ("$-2", 4),
+        ] {
+            let mut buf = buf_with(&["a1", "foo", "b3", "bar", "c5", "foo6"]);
+            buf.set_current(3);
+            let act = dispatch(cmd, &mut buf);
+            assert!(matches!(act, Action::Print(_)), "{cmd}");
+            assert_eq!(buf.current(), line, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_offset_that_leaves_the_buffer_is_an_error() {
+        for cmd in [
+            "1-2p",
+            "$+1p",
+            "1-1p",
+            "99999999999999999999+1p",
+            "9223372036854775807+9p",
+        ] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            buf.set_current(2);
+            assert!(
+                matches!(dispatch(cmd, &mut buf), Action::Error(msg) if msg == "invalid address"),
+                "{cmd}"
+            );
+            assert_eq!(buf.current(), 2, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn move_and_transfer_destinations_take_offsets() {
+        let mut buf = buf_with(&["a", "b", "c", "d"]);
+        let _ = dispatch("1m$-1", &mut buf);
+        assert_eq!(lines_of(&buf), ["b", "c", "a", "d"]);
+        let _ = dispatch("$t1-1", &mut buf);
+        assert_eq!(lines_of(&buf), ["d", "b", "c", "a", "d"]);
     }
 
     // ── non-ASCII input ──────────────────────────────────────

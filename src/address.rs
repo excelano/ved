@@ -19,25 +19,40 @@
 //   /foo/     next line matching foo, searching forward with wraparound
 //   ?foo?     next line matching foo, searching backward with wraparound
 //
-// Compound expressions like $-5 are not supported.
+// Any address can be followed by offsets, which add up: $-5, 5-3, /foo/+1,
+// 1+2-1. A bare + or - is one line, and a number with no sign is added,
+// so `/foo/ 2` is two lines past the match.
 //
 // Author: David M. Anderson
 // Built with AI assistance (Claude, Anthropic)
 
 use crate::bre;
 use crate::buffer::Buffer;
+use std::str::FromStr;
 
-pub enum Address {
+#[derive(Clone)]
+pub struct Address {
+    base: Base,
+    offset: isize,
+}
+
+#[derive(Clone)]
+enum Base {
     Number(usize),
     /// The first line, or 0 in an empty buffer: what `,` starts from.
     First,
     Current,
     Last,
-    Offset(isize),
     Search {
         pattern: Vec<u8>,
         forward: bool,
     },
+}
+
+impl From<Base> for Address {
+    fn from(base: Base) -> Self {
+        Address { base, offset: 0 }
+    }
 }
 
 pub struct Spec {
@@ -64,8 +79,8 @@ impl Spec {
             if first == b',' {
                 return Ok((
                     Spec {
-                        start: Some(Address::First),
-                        end: Some(Address::Last),
+                        start: Some(Base::First.into()),
+                        end: Some(Base::Last.into()),
                     },
                     &input[1..],
                 ));
@@ -73,8 +88,8 @@ impl Spec {
             if first == b';' {
                 return Ok((
                     Spec {
-                        start: Some(Address::Current),
-                        end: Some(Address::Last),
+                        start: Some(Base::Current.into()),
+                        end: Some(Base::Last.into()),
                     },
                     &input[1..],
                 ));
@@ -83,13 +98,13 @@ impl Spec {
 
         // Otherwise: parse one address, then optionally a `,` and
         // a second address.
-        let (start, rest) = parse_one(input)?;
+        let (start, rest) = parse_address(input)?;
         if let Some(rest) = rest.strip_prefix(',') {
-            let (end, rest) = parse_one(rest)?;
+            let (end, rest) = parse_address(rest)?;
             // ed allows a comma with no second address, meaning
             // "end at the last line". e.g. `5,p` = `5,$p`. Most
             // people don't use this but it's part of the language.
-            let end = end.or(Some(Address::Last));
+            let end = end.or(Some(Base::Last.into()));
             return Ok((Spec { start, end }, rest));
         }
         Ok((Spec { start, end: None }, rest))
@@ -106,12 +121,9 @@ impl Spec {
     /// Resolve with current-line as the default for an omitted
     /// spec. Used by `p`, `n`, and most other commands.
     pub fn resolve(&self, buf: &Buffer) -> Result<Range, String> {
-        self.resolve_with(buf, (Address::Current, Address::Current))
+        self.resolve_with(buf, (Base::Current.into(), Base::Current.into()))
     }
 
-    /// Resolve with the whole buffer (`1,$`) as the default for an
-    /// omitted spec. Used by `w` — typing `w foo.txt` with no
-    /// address writes the entire buffer, not just the current line.
     /// The line `a` appends after and `i` inserts before: the last
     /// address given, or the current line. 0 is allowed, meaning before
     /// the first line, and so is an empty buffer, whose current line is 0.
@@ -129,15 +141,22 @@ impl Spec {
         Ok(last)
     }
 
+    /// Resolve with the whole buffer (`1,$`) as the default for an
+    /// omitted spec. Used by `w` — typing `w foo.txt` with no
+    /// address writes the entire buffer, not just the current line.
     pub fn resolve_or_whole(&self, buf: &Buffer) -> Result<Range, String> {
-        self.resolve_with(buf, (Address::Number(1), Address::Last))
+        self.resolve_with(buf, (Base::Number(1).into(), Base::Last.into()))
     }
 
     /// Resolve with `.,.+1` as the default for an omitted spec.
     /// Used by `j` (join) — bare `j` joins the current line with
     /// the next one, matching ed.
     pub fn resolve_or_pair_with_next(&self, buf: &Buffer) -> Result<Range, String> {
-        self.resolve_with(buf, (Address::Current, Address::Offset(1)))
+        let next = Address {
+            base: Base::Current,
+            offset: 1,
+        };
+        self.resolve_with(buf, (Base::Current.into(), next))
     }
 
     fn resolve_with(&self, buf: &Buffer, default: (Address, Address)) -> Result<Range, String> {
@@ -147,8 +166,8 @@ impl Spec {
 
         let (start_addr, end_addr) = match (&self.start, &self.end) {
             (None, None) => default,
-            (Some(s), None) => (clone_addr(s), clone_addr(s)),
-            (Some(s), Some(e)) => (clone_addr(s), clone_addr(e)),
+            (Some(s), None) => (s.clone(), s.clone()),
+            (Some(s), Some(e)) => (s.clone(), e.clone()),
             (None, Some(_)) => unreachable!("parser never produces (None, Some)"),
         };
 
@@ -184,45 +203,67 @@ pub fn parse_dest<'a>(input: &'a str, buf: &Buffer) -> Result<(usize, &'a str), 
     Ok((n, rest))
 }
 
-/// Parse a single address atom. Returns `(maybe_address, rest)`.
-/// `Ok((None, rest))` means "no address here, the rest is the
-/// command letter" — used by callers that need to distinguish an
-/// empty address from a parse error.
-fn parse_one(input: &str) -> Result<(Option<Address>, &str), String> {
-    let bytes = input.as_bytes();
-    let Some(&first) = bytes.first() else {
+/// Parse one address and the offsets after it, along with any blanks
+/// around them. `Ok((None, rest))` means "no address here, the rest is
+/// the command letter". An offset with no address before it is relative
+/// to the current line.
+fn parse_address(input: &str) -> Result<(Option<Address>, &str), String> {
+    let (base, mut rest) = parse_base(skip_blanks(input))?;
+    let mut offset: Option<isize> = None;
+    loop {
+        rest = skip_blanks(rest);
+        let (sign, unsigned) = match rest.as_bytes().first() {
+            Some(b'+') => (1, &rest[1..]),
+            Some(b'-') => (-1, &rest[1..]),
+            Some(b'0'..=b'9') => (1, rest),
+            _ => break,
+        };
+        let (digits, after) = take_digits(unsigned);
+        let lines = if digits.is_empty() {
+            1
+        } else {
+            parse_number::<isize>(digits)?
+        };
+        let total = offset.unwrap_or(0).checked_add(sign * lines);
+        offset = Some(total.ok_or("invalid address")?);
+        rest = after;
+    }
+    let address = match (base, offset) {
+        (None, None) => None,
+        (base, offset) => Some(Address {
+            base: base.unwrap_or(Base::Current),
+            offset: offset.unwrap_or(0),
+        }),
+    };
+    Ok((address, rest))
+}
+
+fn parse_base(input: &str) -> Result<(Option<Base>, &str), String> {
+    let Some(&first) = input.as_bytes().first() else {
         return Ok((None, input));
     };
     match first {
-        b'.' => Ok((Some(Address::Current), &input[1..])),
-        b'$' => Ok((Some(Address::Last), &input[1..])),
-        b'+' | b'-' => {
-            let sign: isize = if first == b'+' { 1 } else { -1 };
-            let (digits, rest) = take_digits(&input[1..]);
-            // `+` alone (no digits) means `+1`, ditto `-`.
-            let n: isize = if digits.is_empty() {
-                1
-            } else {
-                digits
-                    .parse::<isize>()
-                    .map_err(|_| "invalid address".to_string())?
-            };
-            Ok((Some(Address::Offset(sign * n)), rest))
-        }
+        b'.' => Ok((Some(Base::Current), &input[1..])),
+        b'$' => Ok((Some(Base::Last), &input[1..])),
         b'0'..=b'9' => {
             let (digits, rest) = take_digits(input);
-            let n: usize = digits
-                .parse::<usize>()
-                .map_err(|_| "invalid address".to_string())?;
-            Ok((Some(Address::Number(n)), rest))
+            Ok((Some(Base::Number(parse_number(digits)?)), rest))
         }
         b'/' | b'?' => {
             let forward = first == b'/';
             let (pattern, rest) = scan_search_pattern(&input[1..], first);
-            Ok((Some(Address::Search { pattern, forward }), rest))
+            Ok((Some(Base::Search { pattern, forward }), rest))
         }
         _ => Ok((None, input)),
     }
+}
+
+fn skip_blanks(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+fn parse_number<T: FromStr>(digits: &str) -> Result<T, String> {
+    digits.parse().map_err(|_| "invalid address".to_string())
 }
 
 /// Scan a `delim`-terminated search pattern starting right after the
@@ -272,22 +313,15 @@ fn take_digits(s: &str) -> (&str, &str) {
 }
 
 fn resolve_one(addr: &Address, buf: &Buffer) -> Result<usize, String> {
-    match addr {
-        Address::Number(n) => Ok(*n),
-        Address::First => Ok(1.min(buf.len())),
-        Address::Current => Ok(buf.current()),
-        Address::Last => Ok(buf.len()),
-        Address::Offset(n) => {
-            let base = buf.current() as isize;
-            let result = base + n;
-            if result < 0 {
-                Err("invalid address".to_string())
-            } else {
-                Ok(result as usize)
-            }
-        }
-        Address::Search { pattern, forward } => search(pattern, *forward, buf),
-    }
+    let base = match &addr.base {
+        Base::Number(n) => *n,
+        Base::First => 1.min(buf.len()),
+        Base::Current => buf.current(),
+        Base::Last => buf.len(),
+        Base::Search { pattern, forward } => search(pattern, *forward, buf)?,
+    };
+    base.checked_add_signed(addr.offset)
+        .ok_or_else(|| "invalid address".to_string())
 }
 
 /// Scan for the next line matching `pattern`, starting just past the
@@ -316,18 +350,4 @@ fn search(pattern: &[u8], forward: bool, buf: &Buffer) -> Result<usize, String> 
         }
     }
     Err("no match".to_string())
-}
-
-fn clone_addr(a: &Address) -> Address {
-    match a {
-        Address::Number(n) => Address::Number(*n),
-        Address::First => Address::First,
-        Address::Current => Address::Current,
-        Address::Last => Address::Last,
-        Address::Offset(n) => Address::Offset(*n),
-        Address::Search { pattern, forward } => Address::Search {
-            pattern: pattern.clone(),
-            forward: *forward,
-        },
-    }
 }

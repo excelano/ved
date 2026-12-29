@@ -49,6 +49,11 @@ for the last line, or
 or
 .B \-N
 for an offset from the current line.
+An offset can also follow any other address, as in
+.B $\-5
+or
+.BR /pattern/+1 ,
+and several offsets add up.
 .B ,
 selects the whole buffer and
 .B ;
@@ -153,9 +158,9 @@ and shell escapes
 .RB ( ! )
 are not implemented.
 .IP \(bu 2
-Mark addresses and compound addresses such as
-.B $\-1
-are not supported.
+Mark addresses are not supported, and neither is
+.B ;
+as the separator between two addresses.
 The basic regular expression engine does not implement POSIX named
 character classes such as
 .B [[:alpha:]]
