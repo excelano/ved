@@ -59,6 +59,7 @@ The binary is at `target/release/ved`. To install system-wide:
 make build                        # build as your user (needs cargo)
 sudo make install                 # copy binary to /usr/local/bin
 sudo make install PREFIX=/usr     # or specify a different prefix
+make install DESTDIR=stage        # or stage the files for a package
 ```
 
 To run without installing:
