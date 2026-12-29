@@ -400,6 +400,12 @@ fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
         "n" | "number" => return run_print(&spec, buf, PrintMode::Numbered),
         "l" | "list" => return run_print(&spec, buf, PrintMode::List),
         "j" | "join" => return run_join(&spec, buf),
+        "=" => {
+            return match spec.resolve_target_or_last(buf) {
+                Ok(n) => Action::Print(n.to_string()),
+                Err(e) => Action::Error(e),
+            };
+        }
         "h" => return Action::ExplainLastError,
         "H" => return Action::ToggleErrorExplanations,
         "help" => return run_help(),
@@ -602,6 +608,7 @@ ved commands (addresses shown in brackets are optional):
   E [file]              Replace the buffer with file, discarding changes
   q, quit               Quit (warns if buffer modified, repeat to force)
   Q                     Quit, discarding changes
+  [$]=                  Print the addressed line number
   h                     Explain the last error
   H                     Turn error explanations off or on
   help                  Show this help
@@ -1958,7 +1965,7 @@ mod tests {
         };
         for cmd in [
             "a", "i", "c", "d", "p", "n", "l", "j", "m", "t", "s", "g", "v", "w", "wq", "r", "e",
-            "E", "q", "Q", "h", "H", "help",
+            "E", "q", "Q", "h", "H", "=", "help",
         ] {
             let listed = help.lines().any(|l| {
                 l.trim_start()
@@ -2514,6 +2521,36 @@ mod tests {
         let _ = dispatch("2s", &mut buf);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(lines_of(&buf), ["Y", "Y"]);
+    }
+
+    // ── = (line number) command ───────────────────────────────
+
+    #[test]
+    fn equals_prints_the_addressed_line_number() {
+        // Expected values are GNU ed's.
+        for (cmd, number) in [
+            ("=", "3"),
+            (".=", "2"),
+            ("0=", "0"),
+            ("1,2=", "2"),
+            ("/a/=", "1"),
+            ("$-1=", "2"),
+        ] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            buf.set_current(2);
+            assert!(
+                matches!(dispatch(cmd, &mut buf), Action::Print(n) if n == number),
+                "{cmd}"
+            );
+            assert_eq!(buf.current(), 2, "{cmd} must not move the current line");
+        }
+        assert!(matches!(dispatch("=", &mut Buffer::new()), Action::Print(n) if n == "0"));
+    }
+
+    #[test]
+    fn equals_rejects_an_address_past_the_end() {
+        let mut buf = buf_with(&["a", "b"]);
+        assert!(matches!(dispatch("9=", &mut buf), Action::Error(msg) if msg == "invalid address"));
     }
 
     // ── address offsets ──────────────────────────────────────

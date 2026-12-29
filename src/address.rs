@@ -129,12 +129,19 @@ impl Spec {
     /// address given, or the current line. 0 is allowed, meaning before
     /// the first line, and so is an empty buffer, whose current line is 0.
     pub fn resolve_target(&self, buf: &mut Buffer) -> Result<usize, String> {
-        let (first, last) = match (&self.start, &self.end) {
-            (None, None) => return Ok(buf.current()),
-            (Some(s), None) => (s, s),
-            (Some(s), Some(e)) => (s, e),
-            (None, Some(_)) => unreachable!("parser never produces (None, Some)"),
-        };
+        self.resolve_line(buf, Base::Current)
+    }
+
+    /// The line `=` reports: like `resolve_target`, but the last line
+    /// when no address is given.
+    pub fn resolve_target_or_last(&self, buf: &mut Buffer) -> Result<usize, String> {
+        self.resolve_line(buf, Base::Last)
+    }
+
+    fn resolve_line(&self, buf: &mut Buffer, default: Base) -> Result<usize, String> {
+        let default = default.into();
+        let first = self.start.as_ref().unwrap_or(&default);
+        let last = self.end.as_ref().unwrap_or(first);
         let (first, last) = (resolve_one(first, buf)?, resolve_one(last, buf)?);
         if first > buf.len() || last > buf.len() {
             return Err("invalid address".to_string());

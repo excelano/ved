@@ -115,6 +115,7 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `[$]r [file]` | `read` | Read: append a file's contents after the addressed line |
 | `q` | `quit` | Quit (warns on unsaved changes; repeat to force) |
 | `Q` | | Quit unconditionally |
+| `[$]=` | | Print the addressed line number |
 | `h` | | Explain the last error |
 | `H` | | Turn error explanations off or on; off prints a bare `?`, as ed does |
 | | `help` | Print the command reference |
