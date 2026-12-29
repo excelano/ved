@@ -106,7 +106,7 @@ fn print_usage() {
 fn run_repl(options: &Options) -> ExitCode {
     let prompt = options.prompt.as_deref();
     let filename = options.filename.as_deref();
-    let silent = options.silent;
+    let mut messages = Messages::new(options.silent);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -117,7 +117,7 @@ fn run_repl(options: &Options) -> ExitCode {
     // ed's "unsaved changes" guard. The first `q` or `e` on a modified
     // buffer flips this on and prints a warning instead of acting. A
     // second `q` or `e` straight after it goes ahead; any other command
-    // in between resets it.
+    // but `h` in between resets it.
     let mut modified_warned = false;
     let mut had_error = false;
     let exit = |had_error: bool| {
@@ -132,14 +132,13 @@ fn run_repl(options: &Options) -> ExitCode {
     if let Some(f) = filename {
         match load_file(f, &mut buffer) {
             Ok(LoadOutcome::Loaded(bytes)) => {
-                emit(&mut out, &Action::Confirm(format!("{bytes}")), silent);
+                messages.emit(&mut out, Action::Confirm(format!("{bytes}")));
             }
             Ok(LoadOutcome::NewFile) => {
-                emit(&mut out, &Action::Confirm(format!("{f}: new file")), silent);
+                messages.emit(&mut out, Action::Confirm(format!("{f}: new file")));
             }
             Err(e) => {
-                let _ = writeln!(out, "? {e}");
-                had_error = true;
+                had_error = messages.emit(&mut out, Action::Error(e));
             }
         }
     }
@@ -159,7 +158,7 @@ fn run_repl(options: &Options) -> ExitCode {
             Ok(0) => {
                 input_mode = false;
                 if buffer.is_modified() && !modified_warned {
-                    let _ = writeln!(out, "? warning: buffer modified");
+                    messages.warn_modified(&mut out);
                     modified_warned = true;
                     had_error = true;
                     continue;
@@ -193,13 +192,13 @@ fn run_repl(options: &Options) -> ExitCode {
         };
         match action {
             Action::EditModified(_) => {
-                let _ = writeln!(out, "? warning: buffer modified");
+                messages.warn_modified(&mut out);
                 modified_warned = true;
                 had_error = true;
             }
             Action::Quit => {
                 if buffer.is_modified() && !modified_warned {
-                    let _ = writeln!(out, "? warning: buffer modified");
+                    messages.warn_modified(&mut out);
                     modified_warned = true;
                     had_error = true;
                 } else {
@@ -210,7 +209,7 @@ fn run_repl(options: &Options) -> ExitCode {
                 return exit(had_error);
             }
             Action::ConfirmAndQuit(msg) => {
-                emit(&mut out, &Action::Confirm(msg), silent);
+                messages.emit(&mut out, Action::Confirm(msg));
                 return exit(had_error);
             }
             Action::EnterInputMode => {
@@ -220,8 +219,12 @@ fn run_repl(options: &Options) -> ExitCode {
             Action::Done => {
                 modified_warned = false;
             }
+            // `h` after a terse warning must not make `q` warn again.
+            Action::ExplainLastError => {
+                messages.emit(&mut out, Action::ExplainLastError);
+            }
             output => {
-                had_error |= emit(&mut out, &output, silent);
+                had_error |= messages.emit(&mut out, output);
                 modified_warned = false;
             }
         }
@@ -246,29 +249,74 @@ enum Action {
     /// count. `-s` suppresses these.
     Confirm(String),
     Error(String),
+    ExplainLastError,
+    ToggleErrorExplanations,
 }
 
-/// Write an output action and return whether it reported an error.
-fn emit(out: &mut impl Write, action: &Action, silent: bool) -> bool {
-    match action {
-        Action::Print(msg) => {
-            let _ = writeln!(out, "{msg}");
-            false
+/// What ved prints and how: `-s` silences confirmations, `H` turns
+/// error explanations off and on, and `h` explains the last error.
+struct Messages {
+    silent: bool,
+    explain_errors: bool,
+    last_error: Option<String>,
+}
+
+impl Messages {
+    fn new(silent: bool) -> Self {
+        Self {
+            silent,
+            explain_errors: true,
+            last_error: None,
         }
-        Action::Confirm(msg) => {
-            if !silent {
+    }
+
+    /// Carry out an output action and return whether it reported an error.
+    fn emit(&mut self, out: &mut impl Write, action: Action) -> bool {
+        match action {
+            Action::Print(msg) => {
                 let _ = writeln!(out, "{msg}");
             }
-            false
+            Action::Confirm(msg) => {
+                if !self.silent {
+                    let _ = writeln!(out, "{msg}");
+                }
+            }
+            Action::Error(msg) => {
+                let _ = if self.explain_errors {
+                    writeln!(out, "? {msg}")
+                } else {
+                    writeln!(out, "?")
+                };
+                self.last_error = Some(msg);
+                return true;
+            }
+            Action::ExplainLastError => self.explain_last_error(out),
+            Action::ToggleErrorExplanations => {
+                self.explain_errors = !self.explain_errors;
+                let state = if self.explain_errors { "on" } else { "off" };
+                self.emit(out, Action::Confirm(format!("error explanations {state}")));
+                if self.explain_errors {
+                    self.explain_last_error(out);
+                }
+            }
+            Action::Batch(actions) => {
+                return actions
+                    .into_iter()
+                    .fold(false, |err, a| self.emit(out, a) | err);
+            }
+            _ => {}
         }
-        Action::Error(msg) => {
-            let _ = writeln!(out, "? {msg}");
-            true
+        false
+    }
+
+    fn explain_last_error(&self, out: &mut impl Write) {
+        if let Some(msg) = &self.last_error {
+            let _ = writeln!(out, "{msg}");
         }
-        Action::Batch(actions) => actions
-            .iter()
-            .fold(false, |err, a| emit(out, a, silent) | err),
-        _ => false,
+    }
+
+    fn warn_modified(&mut self, out: &mut impl Write) {
+        self.emit(out, Action::Error("warning: buffer modified".to_string()));
     }
 }
 
@@ -352,7 +400,9 @@ fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
         "n" | "number" => return run_print(&spec, buf, PrintMode::Numbered),
         "l" | "list" => return run_print(&spec, buf, PrintMode::List),
         "j" | "join" => return run_join(&spec, buf),
-        "H" | "help" => return run_help(),
+        "h" => return Action::ExplainLastError,
+        "H" => return Action::ToggleErrorExplanations,
+        "help" => return run_help(),
         "Q" => return Action::ForceQuit,
         _ => {}
     }
@@ -508,9 +558,11 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
                 results.push(Action::Error(msg));
                 break;
             }
-            result @ (Action::Print(_) | Action::Confirm(_) | Action::Batch(_)) => {
-                results.push(result)
-            }
+            result @ (Action::Print(_)
+            | Action::Confirm(_)
+            | Action::Batch(_)
+            | Action::ExplainLastError
+            | Action::ToggleErrorExplanations) => results.push(result),
             _ => {}
         }
     }
@@ -550,7 +602,9 @@ ved commands (addresses shown in brackets are optional):
   E [file]              Replace the buffer with file, discarding changes
   q, quit               Quit (warns if buffer modified, repeat to force)
   Q                     Quit, discarding changes
-  H, help               Show this help
+  h                     Explain the last error
+  H                     Turn error explanations off or on
+  help                  Show this help
 
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),
            /re/ (next matching line), ?re? (previous matching line)
@@ -1888,12 +1942,12 @@ mod tests {
         assert!(matches!(act, Action::Error(_)));
     }
 
-    // ── H (help) command ──────────────────────────────────────
+    // ── help command ──────────────────────────────────────────
 
     #[test]
     fn help_command_prints_command_summary() {
         let mut buf = buf_with(&["a"]);
-        let act = dispatch("H", &mut buf);
+        let act = dispatch("help", &mut buf);
         assert!(matches!(act, Action::Print(ref s) if s.contains("ved commands")));
     }
 
@@ -1904,7 +1958,7 @@ mod tests {
         };
         for cmd in [
             "a", "i", "c", "d", "p", "n", "l", "j", "m", "t", "s", "g", "v", "w", "wq", "r", "e",
-            "E", "q", "Q", "H",
+            "E", "q", "Q", "h", "H", "help",
         ] {
             let listed = help.lines().any(|l| {
                 l.trim_start()
@@ -1913,13 +1967,6 @@ mod tests {
             });
             assert!(listed, "help does not list {cmd}");
         }
-    }
-
-    #[test]
-    fn help_long_form_alias_works() {
-        let mut buf = buf_with(&["a"]);
-        let act = dispatch("help", &mut buf);
-        assert!(matches!(act, Action::Print(_)));
     }
 
     // ── a/i/c (append/insert/change) pre-input-mode state ──────

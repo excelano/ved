@@ -136,3 +136,41 @@ fn without_the_script_flag_ved_confirms_each_command() {
         "6\nhello\ndeleted line 1\nwrote 0 bytes to f.txt\n"
     );
 }
+
+#[test]
+fn capital_h_turns_error_explanations_off_and_on() {
+    let r = run(&["-s"], "one\n", "zz\nH\nyy\nH\nxx\nq\n");
+    assert_eq!(
+        r.stdout,
+        "? unknown command: zz\n?\nunknown command: yy\n? unknown command: xx\n"
+    );
+    assert_eq!(r.status, 1);
+}
+
+#[test]
+fn capital_h_confirms_the_new_setting() {
+    let r = run(&[], "one\n", "H\nH\nq\n");
+    assert_eq!(
+        r.stdout,
+        "4\nerror explanations off\nerror explanations on\n"
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn h_explains_the_last_error() {
+    let r = run(&["-s"], "one\n", "h\nH\nzz\n1p\nh\nq\n");
+    assert_eq!(r.stdout, "?\none\nunknown command: zz\n");
+}
+
+#[test]
+fn h_explains_the_modified_buffer_warning_without_resetting_it() {
+    let r = run(&["-s"], "one\n", "H\n1d\nq\nh\nq\n");
+    assert_eq!(r.stdout, "?\nwarning: buffer modified\n");
+}
+
+#[test]
+fn h_and_capital_h_work_inside_g() {
+    let r = run(&["-s"], "one\n", "zz\ng/one/h\ng/one/H\nyy\nq\n");
+    assert_eq!(r.stdout, "? unknown command: zz\nunknown command: zz\n?\n");
+}

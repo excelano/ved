@@ -126,7 +126,12 @@ warns and leaves the editor open; repeat it to quit without saving.
 .B Q
 quits without warning.
 .TP
-.BR help ", " H
+.BR h ", " H
+Explain the last error, or turn error explanations off or on.
+With explanations off, an error prints only
+.BR ? .
+.TP
+.B help
 Show the command reference.
 .SH STANDARDS CONFORMANCE
 .B ved
@@ -134,10 +139,10 @@ supports a subset of POSIX
 .B ed
 and is not a fully conforming implementation.
 .IP \(bu 2
-Errors include an explanation by default. The
-.B H
-command shows the complete reference rather than toggling error
-explanations. Long command names such as
+Error explanations are on at startup, where
+.B ed
+starts with them off.
+Long command names such as
 .B append
 and
 .B quit
@@ -151,8 +156,6 @@ showing or changing the remembered filename
 .RB ( f ),
 toggling the prompt
 .RB ( P ),
-explaining the last error
-.RB ( h ),
 interactive global editing
 .RB ( G " and " V ),
 printing a line number with
