@@ -2553,6 +2553,56 @@ mod tests {
         assert!(matches!(dispatch("9=", &mut buf), Action::Error(msg) if msg == "invalid address"));
     }
 
+    // ── ranges with an address left out ──────────────────────
+
+    #[test]
+    fn a_range_with_an_address_left_out_selects_the_lines_ed_does() {
+        // Each case: address, the lines it selects from line 2.
+        // Expected values are GNU ed's.
+        for (address, lines) in [
+            ("1,", "1"),
+            ("2,", "2"),
+            ("$,", "4"),
+            ("/c/,", "3"),
+            ("1+1,", "2"),
+            (",2", "1 2"),
+            (", 2", "1 2"),
+            (",/c/", "1 2 3"),
+            (",+1", "1 2 3"),
+            (";3", "2 3"),
+            (";+1", "2 3"),
+            (",", "1 2 3 4"),
+            (";", "2 3 4"),
+        ] {
+            let mut buf = buf_with(&["1", "2", "c", "4"]);
+            buf.set_current(2);
+            let Action::Print(printed) = dispatch(&format!("{address}n"), &mut buf) else {
+                panic!("{address} should print");
+            };
+            let numbers: Vec<&str> = printed
+                .lines()
+                .filter_map(|l| l.split('\t').next())
+                .collect();
+            assert_eq!(numbers.join(" "), lines, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_comma_does_not_delete_past_its_address() {
+        let mut buf = buf_with(&["a", "b", "c"]);
+        let _ = dispatch("1,d", &mut buf);
+        assert_eq!(lines_of(&buf), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_leading_semicolon_cannot_reach_back_past_the_current_line() {
+        let mut buf = buf_with(&["a", "b", "c"]);
+        buf.set_current(3);
+        assert!(
+            matches!(dispatch(";1p", &mut buf), Action::Error(msg) if msg == "invalid address")
+        );
+    }
+
     // ── address offsets ──────────────────────────────────────
 
     #[test]

@@ -138,6 +138,7 @@ Addresses specify which lines a command operates on. Most commands default to th
 | `,` | All lines (shorthand for `1,$`) |
 | `;` | Current line to end (shorthand for `.,$`) |
 | `2,7` | Lines 2 through 7 |
+| `2,` / `,7` / `;7` | Short for `2,2`, `1,7` and `.,7` |
 | `/re/` | Next line matching `re`, searching forward (wraps at the end) |
 | `?re?` | Next line matching `re`, searching backward (wraps at the start) |
 

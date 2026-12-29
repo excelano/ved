@@ -58,6 +58,13 @@ and several offsets add up.
 selects the whole buffer and
 .B ;
 selects from the current line to the end.
+With an address after it,
+.B ,
+starts at line 1 and
+.B ;
+at the current line, and an address before a lone
+.B ,
+selects only that line.
 .B /pattern/
 searches forward and
 .B ?pattern?

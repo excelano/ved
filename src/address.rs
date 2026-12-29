@@ -15,6 +15,9 @@
 //   ,         shorthand for 1,$  (whole buffer)
 //   ;         shorthand for .,$  (current to end)
 //   2,4       a range from line 2 to line 4
+//   2,        the same address twice: 2,2
+//   ,4        from line 1: 1,4
+//   ;4        from the current line: .,4
 //   .,+5      from current to current+5
 //   /foo/     next line matching foo, searching forward with wraparound
 //   ?foo?     next line matching foo, searching backward with wraparound
@@ -73,42 +76,24 @@ impl Spec {
     /// This does NOT validate that the addresses are in range —
     /// that's `resolve`'s job. It just tokenizes.
     pub fn parse(input: &str) -> Result<(Spec, &str), String> {
-        // Handle the two shorthand forms first since they're a
-        // single character standing in for a full range.
-        let bytes = input.as_bytes();
-        if let Some(&first) = bytes.first() {
-            if first == b',' {
-                return Ok((
-                    Spec {
-                        start: Some(Base::First.into()),
-                        end: Some(Base::Last.into()),
-                    },
-                    &input[1..],
-                ));
-            }
-            if first == b';' {
-                return Ok((
-                    Spec {
-                        start: Some(Base::Current.into()),
-                        end: Some(Base::Last.into()),
-                    },
-                    &input[1..],
-                ));
-            }
-        }
-
-        // Otherwise: parse one address, then optionally a `,` and
-        // a second address.
         let (start, rest) = parse_address(input)?;
-        if let Some(rest) = rest.strip_prefix(',') {
-            let (end, rest) = parse_address(rest)?;
-            // ed allows a comma with no second address, meaning
-            // "end at the last line". e.g. `5,p` = `5,$p`. Most
-            // people don't use this but it's part of the language.
-            let end = end.or(Some(Base::Last.into()));
-            return Ok((Spec { start, end }, rest));
-        }
-        Ok((Spec { start, end: None }, rest))
+        let first = match rest.as_bytes().first() {
+            Some(b',') => Base::First,
+            Some(b';') if start.is_none() => Base::Current,
+            _ => return Ok((Spec { start, end: None }, rest)),
+        };
+        let (end, rest) = parse_address(&rest[1..])?;
+        let (start, end) = match (start, end) {
+            (None, None) => (first.into(), Base::Last.into()),
+            (None, Some(end)) => (first.into(), end),
+            (Some(start), None) => (start.clone(), start),
+            (Some(start), Some(end)) => (start, end),
+        };
+        let spec = Spec {
+            start: Some(start),
+            end: Some(end),
+        };
+        Ok((spec, rest))
     }
 
     /// True if no address was given at all. Used by commands like
