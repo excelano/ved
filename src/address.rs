@@ -19,6 +19,9 @@
 //   ,4        from line 1: 1,4
 //   ;4        from the current line: .,4
 //   .,+5      from current to current+5
+//   2;+1      as with a comma, but line 2 becomes the current line before
+//             the second address is worked out
+//   1,2,3     only the last two addresses count: 2,3
 //   /foo/     next line matching foo, searching forward with wraparound
 //   ?foo?     next line matching foo, searching backward with wraparound
 //   // or ??  the same searches with the last pattern used
@@ -34,34 +37,29 @@ use crate::bre;
 use crate::buffer::Buffer;
 use std::str::FromStr;
 
-#[derive(Clone)]
-pub struct Address {
+struct Address {
     base: Base,
     offset: isize,
 }
 
-#[derive(Clone)]
 enum Base {
-    Number(usize),
-    /// The first line, or 0 in an empty buffer: what `,` starts from.
-    First,
+    Number(isize),
     Current,
     Last,
-    Search {
-        pattern: Vec<u8>,
-        forward: bool,
-    },
+    Search { pattern: Vec<u8>, forward: bool },
 }
 
-impl From<Base> for Address {
-    fn from(base: Base) -> Self {
-        Address { base, offset: 0 }
-    }
-}
-
+/// The addresses in front of a command, as typed.
 pub struct Spec {
-    pub start: Option<Address>,
-    pub end: Option<Address>,
+    first: Option<Address>,
+    rest: Vec<(Separator, Option<Address>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Separator {
+    Comma,
+    /// Makes the address before it the current line.
+    Semicolon,
 }
 
 pub struct Range {
@@ -76,24 +74,18 @@ impl Spec {
     /// This does NOT validate that the addresses are in range —
     /// that's `resolve`'s job. It just tokenizes.
     pub fn parse(input: &str) -> Result<(Spec, &str), String> {
-        let (start, rest) = parse_address(input)?;
-        let first = match rest.as_bytes().first() {
-            Some(b',') => Base::First,
-            Some(b';') if start.is_none() => Base::Current,
-            _ => return Ok((Spec { start, end: None }, rest)),
-        };
-        let (end, rest) = parse_address(&rest[1..])?;
-        let (start, end) = match (start, end) {
-            (None, None) => (first.into(), Base::Last.into()),
-            (None, Some(end)) => (first.into(), end),
-            (Some(start), None) => (start.clone(), start),
-            (Some(start), Some(end)) => (start, end),
-        };
-        let spec = Spec {
-            start: Some(start),
-            end: Some(end),
-        };
-        Ok((spec, rest))
+        let (first, mut input) = parse_address(input)?;
+        let mut rest = Vec::new();
+        loop {
+            let separator = match input.as_bytes().first() {
+                Some(b',') => Separator::Comma,
+                Some(b';') => Separator::Semicolon,
+                _ => return Ok((Spec { first, rest }, input)),
+            };
+            let (address, after) = parse_address(&input[1..])?;
+            rest.push((separator, address));
+            input = after;
+        }
     }
 
     /// True if no address was given at all. Used by commands like
@@ -101,80 +93,102 @@ impl Spec {
     /// resolving would error but the command should still succeed
     /// (writing a 0-byte file from an empty buffer).
     pub fn is_empty(&self) -> bool {
-        self.start.is_none() && self.end.is_none()
+        self.first.is_none() && self.rest.is_empty()
     }
 
     /// Resolve with current-line as the default for an omitted
     /// spec. Used by `p`, `n`, and most other commands.
     pub fn resolve(&self, buf: &mut Buffer) -> Result<Range, String> {
-        self.resolve_with(buf, (Base::Current.into(), Base::Current.into()))
+        self.resolve_with(buf, (buf.current(), buf.current()))
     }
 
     /// The line `a` appends after and `i` inserts before: the last
     /// address given, or the current line. 0 is allowed, meaning before
     /// the first line, and so is an empty buffer, whose current line is 0.
     pub fn resolve_target(&self, buf: &mut Buffer) -> Result<usize, String> {
-        self.resolve_line(buf, Base::Current)
+        self.resolve_line(buf, buf.current())
     }
 
     /// The line `=` reports: like `resolve_target`, but the last line
     /// when no address is given.
     pub fn resolve_target_or_last(&self, buf: &mut Buffer) -> Result<usize, String> {
-        self.resolve_line(buf, Base::Last)
+        self.resolve_line(buf, buf.len())
     }
 
-    fn resolve_line(&self, buf: &mut Buffer, default: Base) -> Result<usize, String> {
-        let default = default.into();
-        let first = self.start.as_ref().unwrap_or(&default);
-        let last = self.end.as_ref().unwrap_or(first);
-        let (first, last) = (resolve_one(first, buf)?, resolve_one(last, buf)?);
-        if first > buf.len() || last > buf.len() {
-            return Err("invalid address".to_string());
+    fn resolve_line(&self, buf: &mut Buffer, default: usize) -> Result<usize, String> {
+        match self.evaluate(buf)? {
+            Some((_, last)) => line_number(last, buf),
+            None => Ok(default),
         }
-        Ok(last)
     }
 
     /// Resolve with the whole buffer (`1,$`) as the default for an
     /// omitted spec. Used by `w` — typing `w foo.txt` with no
     /// address writes the entire buffer, not just the current line.
     pub fn resolve_or_whole(&self, buf: &mut Buffer) -> Result<Range, String> {
-        self.resolve_with(buf, (Base::Number(1).into(), Base::Last.into()))
+        self.resolve_with(buf, (1, buf.len()))
     }
 
     /// Resolve with `.,.+1` as the default for an omitted spec.
     /// Used by `j` (join) — bare `j` joins the current line with
     /// the next one, matching ed.
     pub fn resolve_or_pair_with_next(&self, buf: &mut Buffer) -> Result<Range, String> {
-        let next = Address {
-            base: Base::Current,
-            offset: 1,
-        };
-        self.resolve_with(buf, (Base::Current.into(), next))
+        self.resolve_with(buf, (buf.current(), buf.current() + 1))
     }
 
-    fn resolve_with(&self, buf: &mut Buffer, default: (Address, Address)) -> Result<Range, String> {
+    fn resolve_with(&self, buf: &mut Buffer, default: (usize, usize)) -> Result<Range, String> {
         if buf.is_empty() {
             return Err("invalid address".to_string());
         }
-
-        let (start_addr, end_addr) = match (&self.start, &self.end) {
-            (None, None) => default,
-            (Some(s), None) => (s.clone(), s.clone()),
-            (Some(s), Some(e)) => (s.clone(), e.clone()),
-            (None, Some(_)) => unreachable!("parser never produces (None, Some)"),
+        let (start, end) = match self.evaluate(buf)? {
+            Some((start, end)) => (line_number(start, buf)?, line_number(end, buf)?),
+            None => default,
         };
-
-        let start = resolve_one(&start_addr, buf)?;
-        let end = resolve_one(&end_addr, buf)?;
-
-        if start == 0 || end == 0 || start > buf.len() || end > buf.len() {
-            return Err("invalid address".to_string());
-        }
-        if start > end {
+        if start == 0 || start > end || end > buf.len() {
             return Err("invalid address".to_string());
         }
         Ok(Range { start, end })
     }
+
+    /// Work out the addresses from left to right and return the last two,
+    /// or the same one twice if there is only one. An earlier address may
+    /// be out of range, so the caller checks the ones it uses.
+    fn evaluate(&self, buf: &mut Buffer) -> Result<Option<(isize, isize)>, String> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut current = buf.current() as isize;
+        let mut last = match (&self.first, self.rest.first()) {
+            (Some(address), _) => resolve_one(address, current, buf)?,
+            (None, Some((Separator::Comma, _))) => 1.min(buf.len()) as isize,
+            (None, _) => current,
+        };
+        let mut previous = last;
+        for (i, (separator, address)) in self.rest.iter().enumerate() {
+            if *separator == Separator::Semicolon {
+                current = last;
+                if let Ok(n) = line_number(current, buf) {
+                    buf.set_current(n);
+                }
+            }
+            previous = last;
+            last = match address {
+                Some(address) => resolve_one(address, current, buf)?,
+                // `,` and `;` alone run to the last line.
+                None if i == 0 && self.first.is_none() => buf.len() as isize,
+                None => last,
+            };
+        }
+        Ok(Some((previous, last)))
+    }
+}
+
+/// Check that an address is a line of the buffer, or 0.
+fn line_number(address: isize, buf: &Buffer) -> Result<usize, String> {
+    usize::try_from(address)
+        .ok()
+        .filter(|&n| n <= buf.len())
+        .ok_or_else(|| "invalid address".to_string())
 }
 
 /// Parse and resolve a single address used as the destination of a
@@ -185,15 +199,12 @@ impl Spec {
 pub fn parse_dest<'a>(input: &'a str, buf: &mut Buffer) -> Result<(usize, &'a str), String> {
     let input = input.trim_start();
     let (spec, rest) = Spec::parse(input)?;
-    if spec.end.is_some() {
+    if !spec.rest.is_empty() {
         return Err("destination must be a single address".to_string());
     }
-    let addr = spec.start.ok_or_else(|| "no destination".to_string())?;
-    let n = resolve_one(&addr, buf)?;
-    if n > buf.len() {
-        return Err("invalid address".to_string());
-    }
-    Ok((n, rest))
+    let address = spec.first.ok_or_else(|| "no destination".to_string())?;
+    let n = resolve_one(&address, buf.current() as isize, buf)?;
+    Ok((line_number(n, buf)?, rest))
 }
 
 /// Parse one address and the offsets after it, along with any blanks
@@ -284,15 +295,14 @@ fn take_digits(s: &str) -> (&str, &str) {
     s.split_at(end)
 }
 
-fn resolve_one(addr: &Address, buf: &mut Buffer) -> Result<usize, String> {
-    let base = match &addr.base {
+fn resolve_one(address: &Address, current: isize, buf: &mut Buffer) -> Result<isize, String> {
+    let base = match &address.base {
         Base::Number(n) => *n,
-        Base::First => 1.min(buf.len()),
-        Base::Current => buf.current(),
-        Base::Last => buf.len(),
-        Base::Search { pattern, forward } => search(pattern, *forward, buf)?,
+        Base::Current => current,
+        Base::Last => buf.len() as isize,
+        Base::Search { pattern, forward } => search(pattern, *forward, current, buf)? as isize,
     };
-    base.checked_add_signed(addr.offset)
+    base.checked_add(address.offset)
         .ok_or_else(|| "invalid address".to_string())
 }
 
@@ -300,13 +310,18 @@ fn resolve_one(addr: &Address, buf: &mut Buffer) -> Result<usize, String> {
 /// current line and wrapping at the buffer ends. Matches ed: on an
 /// empty buffer, or if no line (including the current one, checked
 /// last on wraparound) matches, this errors.
-fn search(pattern: &[u8], forward: bool, buf: &mut Buffer) -> Result<usize, String> {
+fn search(
+    pattern: &[u8],
+    forward: bool,
+    current: isize,
+    buf: &mut Buffer,
+) -> Result<usize, String> {
     if buf.is_empty() {
         return Err("invalid address".to_string());
     }
     let re = buf.recall_pattern(pattern)?;
     let len = buf.len();
-    let mut n = buf.current();
+    let mut n = current.clamp(0, len as isize) as usize;
     for _ in 0..len {
         n = if forward {
             if n >= len { 1 } else { n + 1 }

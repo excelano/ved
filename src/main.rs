@@ -1782,7 +1782,7 @@ mod tests {
 
     #[test]
     fn comma_on_an_empty_buffer_is_address_zero_for_a_and_i() {
-        for cmd in [",a", ",i", ";a", "$a", ".a"] {
+        for cmd in [",a", ",i", ";a", "$a", ".a", "1,$a"] {
             let mut buf = Buffer::new();
             assert!(
                 matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
@@ -1790,7 +1790,7 @@ mod tests {
             );
             assert_eq!(buf.current(), 0, "{cmd}");
         }
-        for cmd in ["1a", "1,$a", ",p"] {
+        for cmd in ["1a", "$,1a", ",p"] {
             let mut buf = Buffer::new();
             assert!(matches!(dispatch(cmd, &mut buf), Action::Error(_)), "{cmd}");
         }
@@ -1983,7 +1983,7 @@ mod tests {
 
     #[test]
     fn append_and_insert_reject_an_address_past_the_end() {
-        for cmd in ["5a", "9,3a", "5i"] {
+        for cmd in ["5a", "3,9a", "5i"] {
             let mut buf = buf_with(&["one", "two", "three"]);
             buf.set_current(1);
             assert!(matches!(dispatch(cmd, &mut buf), Action::Error(_)), "{cmd}");

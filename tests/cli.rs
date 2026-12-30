@@ -377,3 +377,50 @@ fn g_and_v_without_a_closing_delimiter_print_the_lines() {
         assert_eq!((r.stdout.as_str(), r.status), (printed, 0), "{command}");
     }
 }
+
+#[test]
+fn addresses_are_read_from_left_to_right_and_the_last_ones_count() {
+    // POSIX: an address that is not used may be out of range.
+    for (addresses, printed) in [
+        ("1,2,3", "2 3"),
+        ("4,1,2", "1 2"),
+        ("9,1,2", "1 2"),
+        ("1-5,1,2", "1 2"),
+        ("1,2,", "2"),
+        ("1,,", "1"),
+        (",,", "5"),
+        (",;", "5"),
+        (";;", "5"),
+        (";,", "5"),
+        ("2;", "2"),
+        ("2;4", "2 3 4"),
+        ("2;+1", "2 3"),
+        ("2;+1;+1", "3 4"),
+        ("2;3,+2", "3 4"),
+        ("/2/;/[13]/", "2 3"),
+        ("4;?2?,3", "2 3"),
+    ] {
+        let r = run(&["-s"], "1\n2\n3\n4\n5\n", &format!("{addresses}p\nQ\n"));
+        assert_eq!(
+            r.stdout.trim_end().replace('\n', " "),
+            printed,
+            "{addresses}"
+        );
+        assert_eq!(r.status, 0, "{addresses}");
+    }
+    for addresses in ["1,2,9", "3;2", "1;9", "9;+1", "1,3,2"] {
+        let r = run(&["-s"], "1\n2\n3\n4\n5\n", &format!("{addresses}p\nQ\n"));
+        assert_eq!(r.stdout, "? invalid address\n", "{addresses}");
+    }
+}
+
+#[test]
+fn a_semicolon_moves_the_current_line() {
+    // Seventh Edition ed gives the same.
+    for script in ["1;3=\n.=\n", "1;9p\n.=\n"] {
+        let r = run(&["-s"], "1\n2\n3\n", &format!("{script}Q\n"));
+        assert_eq!(r.stdout.lines().last(), Some("1"), "{script}");
+    }
+    let r = run(&["-s"], "1\n2\n3\n", "1;+1d\n,p\nu\n,p\nQ\n");
+    assert_eq!(r.stdout, "3\n1\n2\n3\n");
+}
