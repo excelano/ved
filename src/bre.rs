@@ -93,10 +93,10 @@ const MAX_REPEAT: usize = 255;
 const MAX_PROGRAM: usize = 50_000;
 const MAX_NESTING: usize = 50;
 
-/// Limits on matching with backreferences: states remembered for one
-/// starting point, and choices made in one search.
-const MAX_STATES: usize = 500_000;
-const MAX_CHOICES: usize = 50_000_000;
+/// Limits on one search with backreferences: the states it remembers, to
+/// save trying them again, and the choices it makes before giving up.
+const MAX_STATES: usize = 200_000;
+const MAX_CHOICES: usize = if cfg!(test) { 5_000_000 } else { 100_000_000 };
 
 /// A parsed piece of a pattern.
 #[derive(Debug)]
@@ -614,6 +614,7 @@ impl Regex {
         } else {
             Tried::WithCaptures {
                 states: HashSet::new(),
+                remembered: 0,
                 choices: 0,
                 referenced: &self.referenced,
             }
@@ -624,7 +625,7 @@ impl Regex {
             // A place that led nowhere from an earlier offset leads
             // nowhere from this one, so only captures need a fresh start.
             if let Tried::WithCaptures { states, .. } = &mut states {
-                states.clear();
+                *states = HashSet::new();
             }
             let found = self.match_at(text, offset, &mut states)?;
             if found.is_some() || self.anchored || offset >= text.len() {
@@ -738,26 +739,32 @@ enum Tried<'a> {
     Places(&'a mut BitSet, usize),
     WithCaptures {
         states: HashSet<(usize, usize, Captures)>,
+        remembered: usize,
         choices: usize,
         referenced: &'a [usize],
     },
 }
 
 impl Tried<'_> {
-    /// Record a state and return whether it had not been tried, or fail
-    /// if there are too many.
+    /// Return whether a state is worth trying: false if it is known to have
+    /// been tried. Fails if the search has gone on too long.
     fn is_new(&mut self, step: usize, at: usize, captures: &Captures) -> Result<bool, String> {
         match self {
             Tried::Places(places, steps) => Ok(places.insert(at * *steps + step)),
             Tried::WithCaptures {
                 states,
+                remembered,
                 choices,
                 referenced,
             } => {
                 *choices += 1;
-                if *choices > MAX_CHOICES || states.len() > MAX_STATES {
+                if *choices > MAX_CHOICES {
                     return Err("pattern too complex for this line".to_string());
                 }
+                if *remembered == MAX_STATES {
+                    return Ok(true);
+                }
+                *remembered += 1;
                 let mut relevant = Captures::default();
                 for &n in *referenced {
                     relevant.starts[n - 1] = captures.starts[n - 1];
