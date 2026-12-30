@@ -99,11 +99,12 @@ fn shell(command: &str) -> Command {
     shell
 }
 
-/// `cmd` has its own quoting rules, so it gets the command as typed.
+/// `cmd` has its own quoting rules, so it gets the command as typed. With
+/// `/S` it removes one pair of quotes around the command and no others.
 #[cfg(windows)]
 fn shell(command: &str) -> Command {
     use std::os::windows::process::CommandExt;
     let mut shell = Command::new("cmd");
-    shell.arg("/C").raw_arg(command);
+    shell.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
     shell
 }
