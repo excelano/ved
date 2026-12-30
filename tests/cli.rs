@@ -226,3 +226,74 @@ fn a_substitute_that_misses_inside_g_does_not_fail_the_script() {
     assert_eq!(r.file, "ax\naX\n");
     assert_eq!(r.status, 0);
 }
+
+#[test]
+fn a_shell_command_runs_and_leaves_the_buffer_alone() {
+    let r = run(&["-s"], "a\nb\n", "1p\n!echo hi\n.=\nq\n");
+    assert_eq!(r.stdout.replace('\r', ""), "a\nhi\n1\n");
+    assert_eq!(r.status, 0);
+    let r = run(&[], "a\n", "!echo hi\nq\n");
+    assert_eq!(r.stdout.replace('\r', ""), "2\nhi\n!\n");
+}
+
+#[test]
+fn r_e_and_w_take_a_shell_command_in_place_of_a_file() {
+    let r = run(&["-s"], "b\na\n", "1r !echo new\nw !sort\nq\nq\n");
+    assert_eq!(
+        r.stdout.replace('\r', ""),
+        "a\nb\nnew\n? warning: buffer modified\n"
+    );
+    assert_eq!(r.file, "b\na\n", "w !command does not write the file");
+    let r = run(&["-s"], "b\na\n", "e !echo new\nw\nq\n");
+    assert_eq!(
+        r.file.replace('\r', ""),
+        "new\n",
+        "e !command keeps the filename"
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn a_shell_command_expands_percent_and_a_leading_bang() {
+    let script = "!echo \\%\n!echo %\n!!\n!! \\%\nr !echo [%]\n$p\nQ\n";
+    let r = run(&["-s"], "a\n", script);
+    assert_eq!(
+        r.stdout.replace('\r', ""),
+        "%\n\
+         echo f.txt\nf.txt\n\
+         echo f.txt\nf.txt\n\
+         echo f.txt %\nf.txt %\n\
+         echo [f.txt]\n[f.txt]\n"
+    );
+}
+
+#[test]
+fn a_failing_shell_command_is_reported_but_is_not_an_error() {
+    let r = run(&[], "a\n", "!exit 3\nr !exit 4\nw !exit 5\nq\n");
+    assert_eq!(
+        r.stdout,
+        "2\nexit status 3\n!\n0\nexit status 4\nwrote 2 bytes to !exit 5\nexit status 5\n"
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn a_shell_command_that_cannot_run_is_an_error() {
+    for (command, reason) in [
+        ("!!", "no previous shell command"),
+        ("!", "no shell command"),
+        ("1!echo x", "! takes no address"),
+        ("wq !cat", "wq needs a file; use w !command, then q"),
+        ("g/a/!echo x", "cannot use ! inside g or v"),
+    ] {
+        let r = run(&["-s"], "a\n", &format!("{command}\nq\n"));
+        assert_eq!(r.stdout, format!("? {reason}\n"), "{command}");
+        assert_eq!(r.status, 1, "{command}");
+    }
+}
+
+#[test]
+fn w_does_not_mind_a_command_that_stops_reading() {
+    let r = run(&["-s"], &"line\n".repeat(50_000), "w !exit 0\nq\n");
+    assert_eq!((r.stdout.as_str(), r.status), ("", 0));
+}

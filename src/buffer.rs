@@ -72,6 +72,8 @@ pub struct Buffer {
     // The last pattern an address, `s`, `g` or `v` used, which an empty
     // pattern stands for.
     last_pattern: Option<Rc<Regex>>,
+    // What `!!` runs again.
+    last_shell_command: Option<String>,
     // The current line when the running command began, until it makes
     // its first edit.
     unchanged_since: Option<usize>,
@@ -88,6 +90,7 @@ impl Buffer {
             filename: None,
             last_subst: None,
             last_pattern: None,
+            last_shell_command: None,
             unchanged_since: None,
             last_change: None,
         }
@@ -246,12 +249,21 @@ impl Buffer {
             .ok_or_else(|| "no previous pattern".to_string())
     }
 
+    pub fn last_shell_command(&self) -> Option<&str> {
+        self.last_shell_command.as_deref()
+    }
+
+    pub fn set_last_shell_command(&mut self, command: String) {
+        self.last_shell_command = Some(command);
+    }
+
     /// Take the lines and filename of a newly loaded buffer. The last
-    /// pattern and substitute belong to the session and stay.
+    /// pattern, substitute and shell command belong to the session and stay.
     pub fn replace_contents(&mut self, loaded: Buffer) {
         *self = Buffer {
             last_subst: self.last_subst.take(),
             last_pattern: self.last_pattern.take(),
+            last_shell_command: self.last_shell_command.take(),
             ..loaded
         };
     }

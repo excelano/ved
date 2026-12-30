@@ -118,6 +118,7 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `Q` | | Quit unconditionally |
 | `u` | `undo` | Undo the last command that changed the buffer; a second `u` redoes it |
 | `[$]=` | | Print the addressed line number |
+| `!command` | | Run a shell command (`!!` repeats the last one) |
 | `h` | | Explain the last error |
 | `H` | | Turn error explanations off or on; off prints a bare `?`, as ed does |
 | | `help` | Print the command reference |
@@ -133,6 +134,8 @@ checked by hand
 The list cannot include `g`, `v`, `u` or a command that quits or edits another file. ved checks the whole list before it changes anything.
 
 A backslash at the end of a line also puts a newline in the replacement of `s`, which splits the line.
+
+`e`, `r` and `w` take a `!command` in place of a file: `r !date` reads what the command prints, and `w !sort` sends it the lines, which does not count as saving them. In a shell command `%` stands for the current filename and `\%` for a percent sign. Commands run with `sh`, or with `cmd` on Windows, and ved says so when one fails.
 
 ## Addresses
 

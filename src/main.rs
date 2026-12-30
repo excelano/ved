@@ -10,6 +10,7 @@ mod address;
 mod bre;
 mod buffer;
 mod enc;
+mod shell;
 
 use address::Spec;
 use buffer::{Buffer, Substitution};
@@ -473,7 +474,12 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
         'g' => run_global(&spec, buf, args, false),
         'v' => run_global(&spec, buf, args, true),
         's' => run_substitute(&spec, buf, args),
+        '!' if !spec.is_empty() => Action::Error("! takes no address".to_string()),
+        '!' => run_shell(buf, args),
         'w' => match args.strip_prefix('q') {
+            Some(file) if file.trim_start().starts_with('!') => {
+                Action::Error("wq needs a file; use w !command, then q".to_string())
+            }
             Some(file) if file.is_empty() || file.starts_with(char::is_whitespace) => {
                 match run_write(&spec, buf, file) {
                     Action::Confirm(msg) => Action::ConfirmAndQuit(msg),
@@ -721,7 +727,7 @@ fn refused_in_global(command: &str) -> Option<&str> {
         _ => {}
     }
     match split_command(command)? {
-        ('g' | 'v' | 'e' | 'E', _) => Some(&command[..1]),
+        ('g' | 'v' | 'e' | 'E' | '!', _) => Some(&command[..1]),
         ('w', args) if args.starts_with('q') => Some("wq"),
         _ => None,
     }
@@ -765,6 +771,9 @@ ved commands (addresses shown in brackets are optional):
   Q                     Quit, discarding changes
   u, undo               Undo the last change; again, redo it
   [$]=                  Print the addressed line number
+  !command              Run a shell command; !! repeats the last one.
+                        e, r and w take !command in place of a file.
+                        % in a command is the current filename.
   h                     Explain the last error
   H                     Turn error explanations off or on
   help                  Show this help
@@ -991,12 +1000,51 @@ fn split_lines(content: &str) -> std::str::SplitTerminator<'_, char> {
     content.split_terminator('\n')
 }
 
+/// Run a shell command and say when it is done, as ed does with a `!`.
+fn run_shell(buf: &mut Buffer, args: &str) -> Action {
+    let status = expand_shell_command(buf, args).and_then(|command| shell::run(&command));
+    match status {
+        Ok(status) => {
+            let done = Action::Confirm("!".to_string());
+            match shell::failure(status) {
+                Some(failure) => Action::Batch(vec![Action::Confirm(failure), done]),
+                None => done,
+            }
+        }
+        Err(e) => Action::Error(e),
+    }
+}
+
+/// Expand what follows a `!` into the command to run, and remember it. If
+/// a `!` or `%` was replaced, print the command first, as ed does.
+fn expand_shell_command(buf: &mut Buffer, input: &str) -> Result<String, String> {
+    let (command, replaced) = shell::expand(input, buf.filename(), buf.last_shell_command())?;
+    if replaced {
+        println!("{command}");
+    }
+    buf.set_last_shell_command(command.clone());
+    Ok(command)
+}
+
+/// Confirm what `e`, `r` or `w` did with a shell command, and say so if the
+/// command failed.
+fn confirm_shell(message: String, status: std::process::ExitStatus) -> Action {
+    let message = Action::Confirm(message);
+    match shell::failure(status) {
+        Some(failure) => Action::Batch(vec![message, Action::Confirm(failure)]),
+        None => message,
+    }
+}
+
 /// Edit: replace the buffer with the contents of a file. The file is
 /// loaded into a new buffer, so a failed load leaves the old one as it
 /// was. The unsaved-changes check is the caller's: `e` goes through the
 /// loop's warning, `E` does not.
 fn run_edit(buf: &mut Buffer, args: &str) -> Action {
     let filename_arg = args.trim_start();
+    if let Some(input) = filename_arg.strip_prefix('!') {
+        return edit_shell_output(buf, input);
+    }
 
     let filename = if filename_arg.is_empty() {
         match buf.filename() {
@@ -1017,19 +1065,29 @@ fn run_edit(buf: &mut Buffer, args: &str) -> Action {
     action
 }
 
+/// `e !command`: the buffer's filename stays, since the command is not one.
+fn edit_shell_output(buf: &mut Buffer, input: &str) -> Action {
+    let output = expand_shell_command(buf, input).and_then(|command| shell::read(&command));
+    let (content, status) = match output {
+        Ok(output) => output,
+        Err(e) => return Action::Error(e),
+    };
+    let mut fresh = Buffer::new();
+    for line in split_lines(&content) {
+        fresh.append_after(fresh.len(), line.to_string());
+    }
+    fresh.mark_saved();
+    if let Some(filename) = buf.filename() {
+        fresh.set_filename(filename.to_string());
+    }
+    buf.replace_contents(fresh);
+    confirm_shell(content.len().to_string(), status)
+}
+
 /// Read: append the contents of a file after the addressed line.
 /// Default address: last line ($).
 fn run_read(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
     let filename_arg = args.trim_start();
-
-    let filename = if filename_arg.is_empty() {
-        match buf.filename() {
-            Some(f) => f.to_string(),
-            None => return Action::Error("no current filename".to_string()),
-        }
-    } else {
-        filename_arg.to_string()
-    };
 
     // Resolve the insertion point (default: end of buffer).
     let after = if buf.is_empty() {
@@ -1043,22 +1101,44 @@ fn run_read(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         }
     };
 
+    if let Some(input) = filename_arg.strip_prefix('!') {
+        let output = expand_shell_command(buf, input).and_then(|command| shell::read(&command));
+        return match output {
+            Ok((content, status)) => {
+                insert_lines(buf, after, &content);
+                confirm_shell(content.len().to_string(), status)
+            }
+            Err(e) => Action::Error(e),
+        };
+    }
+
+    let filename = if filename_arg.is_empty() {
+        match buf.filename() {
+            Some(f) => f.to_string(),
+            None => return Action::Error("no current filename".to_string()),
+        }
+    } else {
+        filename_arg.to_string()
+    };
+
     enc::warn_if_non_utf8(&filename);
     let content = match std::fs::read_to_string(&filename) {
         Ok(c) => c,
         Err(e) => return Action::Error(format!("cannot open {filename}: {e}")),
     };
-    let bytes = content.len();
-
-    for (insert_at, line) in (after..).zip(split_lines(&content)) {
-        buf.append_after(insert_at, line.to_string());
-    }
+    insert_lines(buf, after, &content);
 
     if buf.filename().is_none() {
         buf.set_filename(filename);
     }
 
-    Action::Confirm(format!("{bytes}"))
+    Action::Confirm(content.len().to_string())
+}
+
+fn insert_lines(buf: &mut Buffer, after: usize, content: &str) {
+    for (insert_at, line) in (after..).zip(split_lines(content)) {
+        buf.append_after(insert_at, line.to_string());
+    }
 }
 
 /// Substitute: apply a regex replacement to the addressed lines.
@@ -1308,15 +1388,6 @@ fn run_write(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
     // including any leading space. Trim it.
     let filename_arg = args.trim_start();
 
-    let filename: String = if filename_arg.is_empty() {
-        match buf.filename() {
-            Some(f) => f.to_string(),
-            None => return Action::Error("no current filename".to_string()),
-        }
-    } else {
-        filename_arg.to_string()
-    };
-
     // Build the content. The one place we deviate from the normal
     // resolve flow: an empty buffer with no address spec is allowed
     // (it writes a 0-byte file). Anything else goes through the
@@ -1340,6 +1411,26 @@ fn run_write(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
     };
 
     let bytes = content.len();
+
+    if let Some(input) = filename_arg.strip_prefix('!') {
+        let command = match expand_shell_command(buf, input) {
+            Ok(command) => command,
+            Err(e) => return Action::Error(e),
+        };
+        return match shell::write(&command, &content) {
+            Ok(status) => confirm_shell(format!("wrote {bytes} bytes to !{command}"), status),
+            Err(e) => Action::Error(e),
+        };
+    }
+
+    let filename: String = if filename_arg.is_empty() {
+        match buf.filename() {
+            Some(f) => f.to_string(),
+            None => return Action::Error("no current filename".to_string()),
+        }
+    } else {
+        filename_arg.to_string()
+    };
 
     if let Err(e) = std::fs::write(&filename, &content) {
         return Action::Error(format!("cannot write {filename}: {e}"));

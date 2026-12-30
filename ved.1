@@ -156,6 +156,28 @@ that changed nothing, there is nothing to undo.
 Print the number of the addressed line, or of the last line if no address
 is given.
 .TP
+.B !\&\fIcommand\fP
+Run a shell command, using
+.B sh
+(or
+.B cmd
+on Windows).
+.B !!
+repeats the last one, and
+.B %
+in a command stands for the current filename;
+.B \e%
+is a percent sign.
+.BR e ", " r ", and " w
+take
+.BI ! command
+in place of a file.
+Sending the buffer to a command does not count as saving it.
+A command that fails is reported, but is not an error.
+An interrupt meant for the command also ends
+.BR ved ,
+and unsaved changes are lost.
+.TP
 .BR h ", " H
 Explain the last error, or turn error explanations off or on.
 With explanations off, an error prints only
@@ -184,10 +206,8 @@ showing or changing the remembered filename
 .RB ( f ),
 toggling the prompt
 .RB ( P ),
-interactive global editing
-.RB ( G " and " V ),
-and shell escapes
-.RB ( ! )
+and interactive global editing
+.RB ( G " and " V )
 are not implemented.
 .IP \(bu 2
 Mark addresses are not supported, and neither is
