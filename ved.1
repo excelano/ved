@@ -183,6 +183,15 @@ character classes such as
 or interval expressions such as
 .BR \e{2\e} .
 .IP \(bu 2
+Moving lines to after the last line of their own range, as in
+.BR 2m2 ,
+is an error, as POSIX and Seventh Edition
+.B ed
+have it.
+GNU
+.B ed
+accepts it.
+.IP \(bu 2
 Writing to an explicitly named file makes that file the remembered
 filename, even if another filename was already remembered.
 Input files must be UTF-8.

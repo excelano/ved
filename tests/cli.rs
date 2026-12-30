@@ -183,14 +183,6 @@ fn a_global_that_selects_nothing_is_silent_and_succeeds() {
 }
 
 #[test]
-fn a_move_to_after_its_own_last_line_succeeds() {
-    let r = run(&["-s"], "a\nb\nc\n", "2m2\n.=\nw\nq\n");
-    assert_eq!(r.stdout, "2\n");
-    assert_eq!(r.status, 0);
-    assert_eq!(r.file, "a\nb\nc\n");
-}
-
-#[test]
 fn a_substitute_that_misses_inside_g_does_not_fail_the_script() {
     let r = run(&["-s"], "ax\nab\n", "g/a/s/b/X/p\nw\nq\n");
     assert_eq!(r.stdout, "aX\n");

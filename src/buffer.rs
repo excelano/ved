@@ -187,16 +187,16 @@ impl Buffer {
         }
     }
 
-    /// Move lines `start..=end` to after line `after`, which must be
-    /// `end` or lie outside the range. The moved lines lose their marks.
-    /// Returns the new 1-indexed position of the first moved line.
+    /// Move lines `start..=end` to after line `after`, which must lie
+    /// outside the range. The moved lines lose their marks. Returns the
+    /// new 1-indexed position of the first moved line.
     pub fn move_range(&mut self, start: usize, end: usize, after: usize) -> usize {
         let mut block: Vec<Line> = self.lines.drain((start - 1)..end).collect();
         for line in &mut block {
             line.marked = false;
         }
         let count = block.len();
-        let at = if after >= end { after - count } else { after };
+        let at = if after > end { after - count } else { after };
         if after > end {
             // Lines below the block moved up into its place.
             self.first_mark = self.first_mark.min(start - 1);
