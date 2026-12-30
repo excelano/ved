@@ -1439,10 +1439,10 @@ fn run_write(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         return Action::Error(format!("cannot write {filename}: {e}"));
     }
 
-    // Build the confirmation message before we move `filename` into
-    // the buffer's filename slot.
     let msg = format!("wrote {bytes} bytes to {filename}");
-    buf.set_filename(filename);
+    if buf.filename().is_none() {
+        buf.set_filename(filename);
+    }
     if wrote_whole {
         buf.mark_saved();
     }

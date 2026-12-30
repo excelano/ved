@@ -297,3 +297,11 @@ fn w_does_not_mind_a_command_that_stops_reading() {
     let r = run(&["-s"], &"line\n".repeat(50_000), "w !exit 0\nq\n");
     assert_eq!((r.stdout.as_str(), r.status), ("", 0));
 }
+
+#[test]
+fn w_to_another_file_keeps_the_remembered_filename() {
+    let r = run(&["-s"], "a\nb\n", "w other.txt\n1d\nw\nq\n");
+    assert_eq!((r.file.as_str(), r.status), ("b\n", 0));
+    let r = run(&["-s"], "a\nb\n", "1d\nw\n1d\nwq other.txt\n");
+    assert_eq!((r.file.as_str(), r.status), ("b\n", 0));
+}
