@@ -349,3 +349,23 @@ fn a_range_with_no_command_prints_its_last_line() {
         assert_eq!(r.stdout, format!("{line}\n{last}\n"), "{range}");
     }
 }
+
+#[test]
+fn input_that_ends_with_no_text_sets_the_current_line() {
+    for (script, current) in [
+        ("2a\n.\n", "2"),
+        ("2i\n.\n", "2"),
+        ("1i\n.\n", "1"),
+        ("2,3c\n.\n", "2"),
+        ("3,4c\n.\n", "2"),
+        ("1,4c\n.\n", "0"),
+        ("2i\nx\n.\n", "2"),
+        ("2,3c\nx\ny\n.\n", "3"),
+        ("g/b/i\\\n.\n", "2"),
+        ("g/b/c\\\n.\n", "2"),
+        ("g/b/c\\\nx\n", "2"),
+    ] {
+        let r = run(&["-s"], "a\nb\nc\nd\n", &format!("{script}.=\nQ\n"));
+        assert_eq!(r.stdout, format!("{current}\n"), "{script}");
+    }
+}

@@ -115,6 +115,8 @@ fn run_repl(options: &Options) -> ExitCode {
     let mut line = String::new();
     let mut buffer = Buffer::new();
     let mut input_mode = false;
+    // Where `a`, `i` or `c` leaves the current line, until a line is entered.
+    let mut current_if_no_text = None;
     // ed's "unsaved changes" guard. The first `q` or `e` on a modified
     // buffer flips this on and prints a warning instead of acting. A
     // second `q` or `e` straight after it goes ahead; any other command
@@ -158,6 +160,9 @@ fn run_repl(options: &Options) -> ExitCode {
         match reader.read_line(&mut line) {
             Ok(0) => {
                 input_mode = false;
+                if let Some(n) = current_if_no_text.take() {
+                    buffer.set_current(n);
+                }
                 if buffer.is_modified() && !modified_warned {
                     messages.warn_modified(&mut out);
                     modified_warned = true;
@@ -181,7 +186,11 @@ fn run_repl(options: &Options) -> ExitCode {
         if input_mode {
             if trimmed == "." {
                 input_mode = false;
+                if let Some(n) = current_if_no_text.take() {
+                    buffer.set_current(n);
+                }
             } else {
+                current_if_no_text = None;
                 buffer.append_after(buffer.current(), trimmed.to_string());
             }
             continue;
@@ -238,8 +247,9 @@ fn run_repl(options: &Options) -> ExitCode {
                 messages.emit(&mut out, Action::Confirm(msg));
                 return exit(had_error);
             }
-            Action::EnterInputMode => {
+            Action::EnterInputMode { no_text } => {
                 input_mode = true;
+                current_if_no_text = Some(no_text);
                 modified_warned = false;
             }
             Action::Done => {
@@ -267,7 +277,10 @@ enum Action {
     /// `e` on a modified buffer, carrying its argument. The loop
     /// warns the first time and runs the edit the second.
     EditModified(String),
-    EnterInputMode,
+    EnterInputMode {
+        /// The current line if no text is entered.
+        no_text: usize,
+    },
     Done,
     /// Output the user asked for, such as the lines `p` prints.
     Print(String),
@@ -406,21 +419,25 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
     match rest {
         "q" | "quit" => return Action::Quit,
         "a" | "append" => {
-            match spec.resolve_target(buf) {
-                Ok(n) => buf.set_current(n),
-                Err(e) => return Action::Error(e),
-            }
-            return Action::EnterInputMode;
+            return match spec.resolve_target(buf) {
+                Ok(n) => {
+                    buf.set_current(n);
+                    Action::EnterInputMode { no_text: n }
+                }
+                Err(e) => Action::Error(e),
+            };
         }
         "i" | "insert" => {
             // Insert before the target is append after the line above
             // it, so the input-mode loop always appends. 0i and 1i
             // both insert at the top, as in ed.
-            match spec.resolve_target(buf) {
-                Ok(n) => buf.set_current(n.saturating_sub(1)),
-                Err(e) => return Action::Error(e),
-            }
-            return Action::EnterInputMode;
+            return match spec.resolve_target(buf) {
+                Ok(n) => {
+                    buf.set_current(n.saturating_sub(1));
+                    Action::EnterInputMode { no_text: n }
+                }
+                Err(e) => Action::Error(e),
+            };
         }
         "c" | "change" => {
             // Change: delete the addressed range, then enter input
@@ -434,8 +451,9 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
             };
             let start = range.start;
             buf.delete_range(range.start, range.end);
+            let no_text = buf.current();
             buf.set_current(start.saturating_sub(1));
-            return Action::EnterInputMode;
+            return Action::EnterInputMode { no_text };
         }
         "d" | "delete" => return run_delete(&spec, buf),
         "p" | "print" => return run_print(&spec, buf, PrintMode::Plain),
@@ -616,9 +634,12 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
                     results.push(Action::Error(msg));
                     break 'lines;
                 }
-                Action::EnterInputMode => {
+                Action::EnterInputMode { no_text } => {
                     for line in &step.text {
                         buf.append_after(buf.current(), line.to_string());
+                    }
+                    if step.text.is_empty() {
+                        buf.set_current(no_text);
                     }
                 }
                 result @ (Action::Print(_)
@@ -1762,7 +1783,7 @@ mod tests {
         for cmd in [",a", ",i", ";a", "$a", ".a"] {
             let mut buf = Buffer::new();
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
                 "{cmd}"
             );
             assert_eq!(buf.current(), 0, "{cmd}");
@@ -1781,7 +1802,10 @@ mod tests {
         assert_eq!(lines_of(&buf), ["b2", "a1", "a3"]);
         let mut buf = buf_with(&["a1", "b2"]);
         buf.set_current(1);
-        assert!(matches!(dispatch("-1a", &mut buf), Action::EnterInputMode));
+        assert!(matches!(
+            dispatch("-1a", &mut buf),
+            Action::EnterInputMode { .. }
+        ));
         assert_eq!(buf.current(), 0);
         let mut buf = buf_with(&["a1", "b2"]);
         buf.set_current(1);
@@ -1940,7 +1964,7 @@ mod tests {
             let mut buf = buf_with(&["one", "two", "three"]);
             buf.set_current(1);
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
                 "{cmd}"
             );
             assert_eq!(buf.current(), after, "{cmd}");
@@ -1948,7 +1972,7 @@ mod tests {
         for (cmd, after) in [("0i", 0), ("1i", 0), ("3i", 2)] {
             let mut buf = buf_with(&["one", "two", "three"]);
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
                 "{cmd}"
             );
             assert_eq!(buf.current(), after, "{cmd}");
@@ -1964,7 +1988,10 @@ mod tests {
             assert_eq!(buf.current(), 1, "{cmd} must not move the current line");
         }
         let mut empty = Buffer::new();
-        assert!(matches!(dispatch("a", &mut empty), Action::EnterInputMode));
+        assert!(matches!(
+            dispatch("a", &mut empty),
+            Action::EnterInputMode { .. }
+        ));
         assert!(matches!(dispatch("1a", &mut empty), Action::Error(_)));
     }
 
@@ -2389,7 +2416,7 @@ mod tests {
     fn append_positions_current_at_the_addressed_line() {
         let mut buf = buf_with(&["x", "y"]);
         let act = dispatch("1a", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode));
+        assert!(matches!(act, Action::EnterInputMode { .. }));
         assert_eq!(buf.current(), 1);
     }
 
@@ -2397,7 +2424,7 @@ mod tests {
     fn insert_positions_current_before_the_addressed_line() {
         let mut buf = buf_with(&["x", "y"]);
         let act = dispatch("2i", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode));
+        assert!(matches!(act, Action::EnterInputMode { .. }));
         assert_eq!(buf.current(), 1);
     }
 
@@ -2412,7 +2439,7 @@ mod tests {
     fn change_deletes_the_range_and_positions_before_it() {
         let mut buf = buf_with(&["a", "b", "c"]);
         let act = dispatch("1,2c", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode));
+        assert!(matches!(act, Action::EnterInputMode { .. }));
         assert_eq!(buf.len(), 1);
         assert_eq!(buf.line(1), Some("c"));
         assert_eq!(buf.current(), 0);
