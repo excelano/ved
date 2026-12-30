@@ -35,10 +35,24 @@
 enum Atom {
     Literal(Vec<u8>),
     Dot,
-    Class {
-        negated: bool,
-        members: Vec<Vec<u8>>,
-    },
+    Class { negated: bool, members: Vec<Member> },
+}
+
+/// What a bracket expression lists: characters from one to another, or a
+/// named class such as `[:alpha:]`.
+#[derive(Debug)]
+enum Member {
+    Range(char, char),
+    Named(fn(char) -> bool),
+}
+
+impl Member {
+    fn contains(&self, c: char) -> bool {
+        match self {
+            Member::Range(lo, hi) => (*lo..=*hi).contains(&c),
+            Member::Named(is_member) => is_member(c),
+        }
+    }
 }
 
 /// The number of bytes in the UTF-8 sequence led by `byte`. Falls
@@ -71,6 +85,14 @@ pub fn char_width(text: &[u8]) -> usize {
     } else {
         utf8_len(text[0]).min(text.len())
     }
+}
+
+/// The character at the front of `text`, which must not be empty.
+fn char_at(text: &[u8]) -> char {
+    str::from_utf8(&text[..char_width(text)])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 /// One element of a compiled pattern.
@@ -168,10 +190,12 @@ fn bracket_end(pattern: &[u8], start: usize) -> Option<usize> {
     if pattern.get(i) == Some(&b'^') {
         i += 1;
     }
-    // ] is literal in first place.
-    i += 1;
-    while *pattern.get(i)? != b']' {
-        i += 1;
+    let first = i;
+    while i == first || *pattern.get(i)? != b']' {
+        i = match named_member_kind(pattern.get(i..)?, 0) {
+            Some(kind) => named_member_end(pattern, i, kind)?,
+            None => i + 1,
+        };
     }
     Some(i + 1)
 }
@@ -453,96 +477,126 @@ fn parse_literal(pattern: &[u8], i: usize) -> (Atom, usize) {
 }
 
 /// Parse a bracket expression starting at the `[` at position
-/// `start`. Returns a Class atom with the fully expanded member
-/// list and the index just past the closing `]`.
+/// `start`. Returns a Class atom and the index just past the closing `]`.
 ///
 /// Follows POSIX BRE bracket rules:
 ///   - `]` as the first character (after optional `^`) is literal
 ///   - `-` at the start or end is literal, not a range
-///   - `a-z` in the middle is a range, expanded inline
+///   - `a-z` in the middle is a range, by code point
+///   - `[:alpha:]` is a named class, and `[.x.]` and `[=x=]` are `x`
 ///   - `[^...]` negates the class
-///
-/// A member can be a multi-byte UTF-8 character (`[é]`), taken
-/// verbatim from the pattern bytes. A `lo-hi` range only expands
-/// when both endpoints are single-byte, since a byte-value range
-/// over multi-byte characters (`[à-ÿ]`) is a locale-collation
-/// question this engine doesn't take on; a multi-byte endpoint falls
-/// through to being parsed as its own literal member instead, with
-/// the `-` as another literal member.
 fn parse_bracket(pattern: &[u8], start: usize) -> Result<(Atom, usize), String> {
-    let mut i = start + 1; // skip '['
-
-    let negated = if i < pattern.len() && pattern[i] == b'^' {
-        i += 1;
-        true
-    } else {
-        false
-    };
-
-    let mut members: Vec<Vec<u8>> = Vec::new();
-
-    // ] as the very first character (after optional ^) is literal.
-    if i < pattern.len() && pattern[i] == b']' {
-        members.push(vec![b']']);
+    let mut i = start + 1;
+    let negated = pattern.get(i) == Some(&b'^');
+    if negated {
         i += 1;
     }
 
-    while i < pattern.len() && pattern[i] != b']' {
-        // Range: lo-hi, but only when - is followed by a char that
-        // isn't the closing ] and both endpoints are single-byte.
-        if utf8_len(pattern[i]) == 1
-            && i + 2 < pattern.len()
-            && pattern[i + 1] == b'-'
-            && pattern[i + 2] != b']'
-            && utf8_len(pattern[i + 2]) == 1
-        {
-            let lo = pattern[i];
-            let hi = pattern[i + 2];
-            if lo > hi {
-                return Err(format!("invalid range: {}-{}", lo as char, hi as char));
-            }
-            for c in lo..=hi {
-                members.push(vec![c]);
-            }
-            i += 3;
-        } else {
-            let w = utf8_len(pattern[i]).min(pattern.len() - i);
-            members.push(pattern[i..i + w].to_vec());
-            i += w;
+    let first = i;
+    let mut members = Vec::new();
+    loop {
+        match pattern.get(i) {
+            None => return Err("unmatched [".to_string()),
+            Some(b']') if i > first => break,
+            Some(_) => {}
         }
-    }
-
-    if i == pattern.len() {
-        return Err("unmatched [".to_string());
+        let (member, next) = parse_member(pattern, i)?;
+        i = next;
+        let is_range =
+            pattern.get(i) == Some(&b'-') && pattern.get(i + 1).is_some_and(|&c| c != b']');
+        if !is_range {
+            members.push(member);
+            continue;
+        }
+        let (last, next) = parse_member(pattern, i + 1)?;
+        i = next;
+        members.push(match (member, last) {
+            (Member::Range(lo, _), Member::Range(hi, _)) if lo <= hi => Member::Range(lo, hi),
+            (Member::Range(lo, _), Member::Range(hi, _)) => {
+                return Err(format!("invalid range: {lo}-{hi}"));
+            }
+            _ => return Err("a character class cannot be the end of a range".to_string()),
+        });
     }
     Ok((Atom::Class { negated, members }, i + 1))
 }
 
+/// Parse one character or `[:name:]`, `[.x.]` or `[=x=]` inside brackets.
+/// A single character is a range from itself to itself.
+fn parse_member(pattern: &[u8], i: usize) -> Result<(Member, usize), String> {
+    let Some(kind) = named_member_kind(pattern, i) else {
+        let c = char_at(&pattern[i..]);
+        return Ok((Member::Range(c, c), i + c.len_utf8()));
+    };
+    let end =
+        named_member_end(pattern, i, kind).ok_or_else(|| format!("unmatched [{}", kind as char))?;
+    let name = String::from_utf8_lossy(&pattern[i + 2..end - 2]);
+    let mut chars = name.chars();
+    let member = match (kind, chars.next(), chars.next()) {
+        (b':', ..) => Member::Named(
+            named_class(&name).ok_or_else(|| format!("unknown character class: [:{name}:]"))?,
+        ),
+        (_, Some(c), None) => Member::Range(c, c),
+        _ => return Err(format!("unknown collating element: {name}")),
+    };
+    Ok((member, end))
+}
+
+/// The `:`, `.` or `=` of a `[:name:]`, `[.x.]` or `[=x=]` at `i`.
+fn named_member_kind(pattern: &[u8], i: usize) -> Option<u8> {
+    match pattern[i..] {
+        [b'[', kind @ (b':' | b'.' | b'='), ..] => Some(kind),
+        _ => None,
+    }
+}
+
+/// The index just past the named member of this `kind` that opens at `i`.
+fn named_member_end(pattern: &[u8], i: usize, kind: u8) -> Option<usize> {
+    let name = i + 2;
+    let len = pattern[name..].windows(2).position(|w| w == [kind, b']'])?;
+    Some(name + len + 2)
+}
+
+/// The POSIX character classes, extended to Unicode except for the digits.
+fn named_class(name: &str) -> Option<fn(char) -> bool> {
+    Some(match name {
+        "alpha" => char::is_alphabetic,
+        "digit" => |c| c.is_ascii_digit(),
+        "alnum" => is_alnum,
+        "upper" => char::is_uppercase,
+        "lower" => char::is_lowercase,
+        "space" => char::is_whitespace,
+        "blank" => |c| matches!(c, ' ' | '\t'),
+        "punct" => |c| is_graph(c) && !is_alnum(c),
+        "cntrl" => char::is_control,
+        "graph" => is_graph,
+        "print" => |c| !c.is_control(),
+        "xdigit" => |c| c.is_ascii_hexdigit(),
+        _ => return None,
+    })
+}
+
+fn is_alnum(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit()
+}
+
+fn is_graph(c: char) -> bool {
+    !c.is_control() && !c.is_whitespace()
+}
+
 /// Does `atom` match at the front of `text`? Returns the number of
 /// bytes consumed on a match, or `None`.
-///
-/// `Literal` matches its one character. `Dot` consumes one whole character. `Class` consumes exactly the
-/// matched member's byte length when a member matches; when none
-/// does (the case that fires for a negated class), it consumes one
-/// whole character, same as `Dot` — "not in this class" means "any
-/// other character," not "any other byte."
 fn atom_width(atom: &Atom, text: &[u8]) -> Option<usize> {
     if text.is_empty() {
         return None;
     }
     match atom {
         Atom::Literal(c) => text.starts_with(c).then_some(c.len()),
-        Atom::Dot => Some(utf8_len(text[0]).min(text.len())),
+        Atom::Dot => Some(char_width(text)),
         Atom::Class { negated, members } => {
-            let matched = members
-                .iter()
-                .find(|m| text.len() >= m.len() && &text[..m.len()] == m.as_slice())
-                .map(Vec::len);
-            match (*negated, matched) {
-                (false, found) => found,
-                (true, Some(_)) => None,
-                (true, None) => Some(utf8_len(text[0]).min(text.len())),
-            }
+            let c = char_at(text);
+            let listed = members.iter().any(|m| m.contains(c));
+            (listed != *negated).then(|| char_width(text))
         }
     }
 }
@@ -843,6 +897,65 @@ mod tests {
     }
 
     #[test]
+    fn named_classes_match_their_characters() {
+        for (name, members, others) in [
+            ("alpha", "aZé", "1_ "),
+            ("digit", "09", "a٣ "),
+            ("alnum", "aZé5", "_ "),
+            ("upper", "AÉ", "aé1"),
+            ("lower", "aé", "AÉ1"),
+            ("space", " \t\r", "a_"),
+            ("blank", " \t", "a\r"),
+            ("punct", "!_~", "a1 "),
+            ("cntrl", "\t\u{1}", "a "),
+            ("graph", "a1!é", " \t"),
+            ("print", "a1! é", "\t"),
+            ("xdigit", "09afAF", "gé"),
+        ] {
+            let re = compile(format!("^[[:{name}:]]$").as_bytes());
+            let not = compile(format!("^[^[:{name}:]]$").as_bytes());
+            for (chars, expected) in [(members, true), (others, false)] {
+                for c in chars.chars() {
+                    let text = c.to_string();
+                    assert_eq!(re.find(text.as_bytes()).is_some(), expected, "{name} {c:?}");
+                    assert_eq!(
+                        not.find(text.as_bytes()).is_some(),
+                        !expected,
+                        "^{name} {c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_named_class_can_share_brackets() {
+        let m = compile(b"[_[:digit:]x-z-]*").find(b"_1y-9a").unwrap();
+        assert_eq!((m.start, m.end), (0, 5));
+        // Outside a second pair of brackets, [:digit:] is a set of characters.
+        assert!(has_match(b"^[:digit:]*$", b"dig:it"));
+    }
+
+    #[test]
+    fn a_collating_element_or_equivalence_class_is_one_character() {
+        assert!(has_match(b"^[[.-.][=a=][.].]]*$", b"a-]"));
+        for bad in [
+            "[[:word:]]",
+            "[[.ab.]]",
+            "[[==]]",
+            "[[:alpha:]-z]",
+            "[a-[:digit:]]",
+        ] {
+            assert!(Regex::compile(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Regex::compile(b"[[:word:]]").unwrap_err(),
+            "unknown character class: [:word:]"
+        );
+        assert_eq!(Regex::compile(b"[[:alpha]").unwrap_err(), "unmatched [:");
+    }
+
+    #[test]
     fn class_rejects_nonmember() {
         assert!(!has_match(b"[abc]", b"d"));
     }
@@ -933,14 +1046,10 @@ mod tests {
     }
 
     #[test]
-    fn range_endpoint_that_is_multibyte_falls_back_to_literal_members() {
-        // "é-z" can't be a byte-value range (é isn't one byte), so
-        // é, -, and z are each their own literal member instead of
-        // silently doing something byte-value-nonsensical.
-        assert!(has_match("[é-z]".as_bytes(), "é".as_bytes()));
-        assert!(has_match(b"[\xc3\xa9-z]", b"-"));
-        assert!(has_match("[é-z]".as_bytes(), b"z"));
-        assert!(!has_match("[é-z]".as_bytes(), b"m"));
+    fn a_range_can_run_between_multi_byte_characters() {
+        assert!(has_match("^[а-я]*$".as_bytes(), "привет".as_bytes()));
+        assert!(!has_match("[à-ÿ]".as_bytes(), b"-"));
+        assert!(Regex::compile("[é-z]".as_bytes()).is_err());
     }
 
     // Bracket + star

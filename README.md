@@ -155,10 +155,15 @@ ved implements the core of POSIX Basic Regular Expressions (BRE) with its own en
 | `^` / `$` | Start / end of line anchors |
 | `[abc]` | Character class: matches a, b, or c |
 | `[^abc]` | Negated class: matches anything except a, b, c |
-| `[a-z]` | Range: matches any lowercase letter |
+| `[a-z]` | Range: matches any lowercase letter from a to z |
+| `[[:alpha:]]` | Named class: `alpha`, `digit`, `alnum`, `upper`, `lower`, `space`, `blank`, `punct`, `cntrl`, `graph`, `print` or `xdigit` |
 | `\(...\)` | Capturing group |
 | `\1` ... `\9` | Backreference to captured group |
 | `\0NN` | Octal byte literal (3-digit, leading zero, range `\000`-`\077`) |
+
+A named class can sit beside other members, as in `[[:alpha:]_-]`, and includes accented and non-Latin letters; `digit` and `xdigit` are ASCII only.
+
+A pattern ved cannot use, such as one with an unclosed bracket, is an error that says what is wrong. So are GNU's word boundaries `\<` and `\>`, which are not in POSIX.
 
 An empty pattern stands for the last one used in an address, `s`, `g` or `v`: after `/foo/`, `s//bar/` replaces `foo`.
 

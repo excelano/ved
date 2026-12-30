@@ -2061,6 +2061,9 @@ mod tests {
         dispatch("1s/[/]/-/", &mut buf);
         assert_eq!(lines_of(&buf), ["a-b", "c"]);
         let mut buf = buf_with(&["a/b", "c"]);
+        dispatch("1s/[[:digit:]/]/-/", &mut buf);
+        assert_eq!(lines_of(&buf), ["a-b", "c"]);
+        let mut buf = buf_with(&["a/b", "c"]);
         dispatch("g/[^/a-z]*[/]/d", &mut buf);
         assert_eq!(lines_of(&buf), ["c"]);
         let mut buf = buf_with(&["c", "a/b", "?"]);
