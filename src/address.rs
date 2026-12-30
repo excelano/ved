@@ -259,11 +259,7 @@ fn parse_number<T: FromStr>(digits: &str) -> Result<T, String> {
     digits.parse().map_err(|_| "invalid address".to_string())
 }
 
-/// Scan a `delim`-terminated search pattern starting right after the
-/// opening delimiter. An escaped delimiter becomes a literal
-/// delimiter, which is safe because the only search delimiters, `/`
-/// and `?`, mean nothing to a BRE; other escapes pass through
-/// unchanged for the regex engine to interpret.
+/// Scan a search pattern starting right after the opening delimiter.
 ///
 /// The closing delimiter may be omitted if the pattern runs to the
 /// end of the line (`/foo` with no trailing `/`), matching ed: the
@@ -271,27 +267,10 @@ fn parse_number<T: FromStr>(digits: &str) -> Result<T, String> {
 /// letter left to parse, so the caller falls back to its bare-address
 /// "print" default.
 fn scan_search_pattern(input: &str, delim: u8) -> (Vec<u8>, &str) {
-    let bytes = input.as_bytes();
-    let mut result = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == delim {
-            return (result, &input[i + 1..]);
-        }
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == delim {
-                result.push(delim);
-            } else {
-                result.push(bytes[i]);
-                result.push(bytes[i + 1]);
-            }
-            i += 2;
-        } else {
-            result.push(bytes[i]);
-            i += 1;
-        }
+    match bre::scan_pattern(input.as_bytes(), delim) {
+        Some((pattern, rest)) => (pattern, &input[input.len() - rest.len()..]),
+        None => (input.as_bytes().to_vec(), ""),
     }
-    (result, "")
 }
 
 /// Pull a run of ASCII digits off the front of `s`. Returns the
@@ -325,7 +304,7 @@ fn search(pattern: &[u8], forward: bool, buf: &mut Buffer) -> Result<usize, Stri
     if buf.is_empty() {
         return Err("invalid address".to_string());
     }
-    let re = bre::Regex::compile(&buf.recall_pattern(pattern)?);
+    let re = buf.recall_pattern(pattern)?;
     let len = buf.len();
     let mut n = buf.current();
     for _ in 0..len {

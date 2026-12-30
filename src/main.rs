@@ -503,8 +503,7 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     }
     let after_delim = &args_bytes[1..];
 
-    // Parse pattern: read until unescaped delimiter.
-    let (pattern, rest) = match scan_delimited(after_delim, delim) {
+    let (pattern, rest) = match bre::scan_pattern(after_delim, delim) {
         Some(r) => r,
         None => return Action::Error("unterminated pattern".to_string()),
     };
@@ -527,8 +526,8 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
         Err(e) => return Action::Error(e),
     };
 
-    let re = match buf.recall_pattern(pattern) {
-        Ok(p) => bre::Regex::compile(&p),
+    let re = match buf.recall_pattern(&pattern) {
+        Ok(re) => re,
         Err(e) => return Action::Error(e),
     };
 
@@ -928,7 +927,7 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         match buf.last_subst() {
             Some(last) => {
                 let last = last.clone();
-                let _ = buf.recall_pattern(&last.pattern);
+                buf.set_last_pattern(last.pattern.clone());
                 (last, None)
             }
             None => return Action::Error("no previous substitute".to_string()),
@@ -940,7 +939,7 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         }
         let rest = &args[1..];
 
-        let (pattern, rest) = match scan_delimited(rest, delim) {
+        let (pattern, rest) = match bre::scan_pattern(rest, delim) {
             Some(r) => r,
             None => return Action::Error("unterminated pattern".to_string()),
         };
@@ -959,8 +958,8 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             Ok(s) => s,
             Err(e) => return Action::Error(e),
         };
-        let pattern = match buf.recall_pattern(pattern) {
-            Ok(p) => p,
+        let pattern = match buf.recall_pattern(&pattern) {
+            Ok(re) => re,
             Err(e) => return Action::Error(e),
         };
         let subst = Substitution {
@@ -973,8 +972,6 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         (subst, mode)
     };
 
-    let re = bre::Regex::compile(&subst.pattern);
-
     let mut last_modified_line = None;
 
     for n in range.start..=range.end {
@@ -984,7 +981,13 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
         };
         let line_bytes = line.as_bytes();
 
-        let new_line = substitute(&re, line_bytes, &subst.replacement, subst.nth, subst.global);
+        let new_line = substitute(
+            &subst.pattern,
+            line_bytes,
+            &subst.replacement,
+            subst.nth,
+            subst.global,
+        );
 
         if let Some(new_bytes) = new_line {
             // Always valid UTF-8: `line_bytes` and `replacement` are
@@ -1019,13 +1022,11 @@ fn valid_delimiter(delim: u8) -> bool {
     delim.is_ascii() && !matches!(delim, b' ' | b'\n')
 }
 
-/// Split `input` at the first unescaped `delim`, returning the field
-/// before it and the rest after it, or None if there is no closing
-/// delimiter. Escapes are skipped, not interpreted: `\.` stays `\.`,
-/// so the pattern compiler and the replacement expander, which know
-/// what an escape means, see what the user typed. An escaped delimiter
-/// reaches them as backslash-delimiter, which both read as the literal
-/// character.
+/// Split a replacement from what follows it at the first unescaped
+/// `delim`, or return None if there is no closing delimiter. Escapes are
+/// skipped, not interpreted, so the replacement expander, which knows
+/// what they mean, sees what the user typed. It reads an escaped
+/// delimiter as the literal character.
 fn scan_delimited(input: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
     let mut i = 0;
     while i < input.len() {
@@ -2010,6 +2011,76 @@ mod tests {
         let mut buf = buf_with(&["x"]);
         let act = dispatch("g", &mut buf);
         assert!(matches!(act, Action::Error(_)));
+    }
+
+    #[test]
+    fn a_pattern_that_cannot_be_used_says_why() {
+        for (pattern, reason) in [
+            ("[ab", "unmatched ["),
+            ("a\\(b", "unmatched \\("),
+            ("a\\)b", "unmatched \\)"),
+            ("[b-a]", "invalid range: b-a"),
+            ("a\\1", "invalid back reference: \\1"),
+            ("\\(a\\1\\)", "invalid back reference: \\1"),
+            ("\\<a", "\\< is not supported"),
+            ("a\\>", "\\> is not supported"),
+        ] {
+            for cmd in [
+                format!("s/{pattern}/X/"),
+                format!("g/{pattern}/p"),
+                format!("/{pattern}/p"),
+            ] {
+                let mut buf = buf_with(&["a", "ab"]);
+                let act = dispatch(&cmd, &mut buf);
+                assert!(
+                    matches!(act, Action::Error(ref msg) if msg == reason),
+                    "{cmd}"
+                );
+            }
+        }
+        let act = dispatch("/a\\", &mut buf_with(&["a"]));
+        assert!(matches!(act, Action::Error(msg) if msg == "trailing backslash"));
+    }
+
+    #[test]
+    fn a_bad_pattern_does_not_replace_the_last_one() {
+        let mut buf = buf_with(&["ab"]);
+        dispatch("s/a/x/", &mut buf);
+        dispatch("s/[/y/", &mut buf);
+        buf.replace_line(1, "ab".to_string());
+        dispatch("s", &mut buf);
+        assert_eq!(lines_of(&buf), ["xb"]);
+        buf.replace_line(1, "ab".to_string());
+        dispatch("s//z/", &mut buf);
+        assert_eq!(lines_of(&buf), ["zb"]);
+    }
+
+    #[test]
+    fn a_delimiter_inside_brackets_does_not_end_the_pattern() {
+        let mut buf = buf_with(&["a/b", "c"]);
+        dispatch("1s/[/]/-/", &mut buf);
+        assert_eq!(lines_of(&buf), ["a-b", "c"]);
+        let mut buf = buf_with(&["a/b", "c"]);
+        dispatch("g/[^/a-z]*[/]/d", &mut buf);
+        assert_eq!(lines_of(&buf), ["c"]);
+        let mut buf = buf_with(&["c", "a/b", "?"]);
+        dispatch("/[]/]/d", &mut buf);
+        assert_eq!(lines_of(&buf), ["c", "?"]);
+        dispatch("?[?]?d", &mut buf);
+        assert_eq!(lines_of(&buf), ["c"]);
+    }
+
+    #[test]
+    fn an_escaped_delimiter_is_literal_even_if_the_escape_means_something() {
+        for (cmd, expected) in [
+            ("s(a\\(b(X(", "X<1"),
+            ("s<b\\<<X<", "a(X1"),
+            ("s1\\11X1", "a(b<X"),
+        ] {
+            let mut buf = buf_with(&["a(b<1"]);
+            dispatch(cmd, &mut buf);
+            assert_eq!(lines_of(&buf), [expected], "{cmd}");
+        }
     }
 
     #[test]

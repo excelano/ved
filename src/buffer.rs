@@ -25,9 +25,12 @@
 // Author: David M. Anderson
 // Built with AI assistance (Claude, Anthropic)
 
+use crate::bre::Regex;
+use std::rc::Rc;
+
 #[derive(Clone)]
 pub struct Substitution {
-    pub pattern: Vec<u8>,
+    pub pattern: Rc<Regex>,
     pub replacement: Vec<u8>,
     pub nth: usize,
     pub global: bool,
@@ -51,7 +54,7 @@ pub struct Buffer {
     last_subst: Option<Substitution>,
     // The last pattern an address, `s`, `g` or `v` used, which an empty
     // pattern stands for.
-    last_pattern: Option<Vec<u8>>,
+    last_pattern: Option<Rc<Regex>>,
 }
 
 impl Buffer {
@@ -150,11 +153,16 @@ impl Buffer {
         self.last_subst = Some(subst);
     }
 
+    pub fn set_last_pattern(&mut self, pattern: Rc<Regex>) {
+        self.last_pattern = Some(pattern);
+    }
+
     /// The pattern to match with: `pattern` itself, which becomes the
-    /// last one used, or the last one used if `pattern` is empty.
-    pub fn recall_pattern(&mut self, pattern: &[u8]) -> Result<Vec<u8>, String> {
+    /// last one used if it compiles, or the last one used if `pattern`
+    /// is empty.
+    pub fn recall_pattern(&mut self, pattern: &[u8]) -> Result<Rc<Regex>, String> {
         if !pattern.is_empty() {
-            self.last_pattern = Some(pattern.to_vec());
+            self.last_pattern = Some(Rc::new(Regex::compile(pattern)?));
         }
         self.last_pattern
             .clone()

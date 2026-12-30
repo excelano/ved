@@ -136,11 +136,51 @@ impl Match {
     }
 }
 
+/// Split `input` at the `delim` that ends the pattern at its front, or
+/// return None if there is none. A delimiter that is escaped or inside a
+/// bracket expression belongs to the pattern. An escaped one is a literal
+/// character, so its backslash goes, unless the delimiter means something
+/// to a BRE when it stands alone.
+pub fn scan_pattern(input: &[u8], delim: u8) -> Option<(Vec<u8>, &[u8])> {
+    let mut pattern = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let next = match input[i] {
+            c if c == delim => return Some((pattern, &input[i + 1..])),
+            b'\\' if input.get(i + 1) == Some(&delim) && !b".*[]^$".contains(&delim) => {
+                i += 1;
+                i + 1
+            }
+            b'\\' => (i + 2).min(input.len()),
+            b'[' => bracket_end(input, i).unwrap_or(i + 1),
+            _ => i + 1,
+        };
+        pattern.extend_from_slice(&input[i..next]);
+        i = next;
+    }
+    None
+}
+
+/// The index just past the bracket expression that opens at `start`, or
+/// None if it is not closed.
+fn bracket_end(pattern: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if pattern.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    // ] is literal in first place.
+    i += 1;
+    while *pattern.get(i)? != b']' {
+        i += 1;
+    }
+    Some(i + 1)
+}
+
 // ── Compiler ─────────────────────────────────────────────────
 
 impl Regex {
-    /// Compile a BRE pattern from raw bytes.
-    pub fn compile(pattern: &[u8]) -> Regex {
+    /// Compile a BRE pattern from raw bytes, or say what is wrong with it.
+    pub fn compile(pattern: &[u8]) -> Result<Regex, String> {
         let mut elements = Vec::new();
         let mut i = 0;
         let mut group_num: usize = 0;
@@ -163,7 +203,10 @@ impl Regex {
             // Backslash sequences: \( \) for groups, \1-\9 for
             // backreferences, \0NN for octal byte literal, \X for
             // literal X.
-            if pattern[i] == b'\\' && i + 1 < pattern.len() {
+            if pattern[i] == b'\\' {
+                if i + 1 == pattern.len() {
+                    return Err("trailing backslash".to_string());
+                }
                 // \0NN — 3-digit octal byte literal. Leading 0 only
                 // (so \1..\9 stay reserved for backreferences). Two
                 // octal digits after the leading zero cover 0-077.
@@ -192,17 +235,22 @@ impl Regex {
                         continue;
                     }
                     b')' => {
-                        if let Some(n) = group_stack.pop() {
-                            elements.push(Element::GroupEnd(n));
-                        }
+                        let n = group_stack.pop().ok_or("unmatched \\)")?;
+                        elements.push(Element::GroupEnd(n));
                         i += 2;
                         continue;
                     }
                     c @ b'1'..=b'9' => {
                         let n = (c - b'0') as usize;
+                        if n > group_num || group_stack.contains(&n) {
+                            return Err(format!("invalid back reference: \\{n}"));
+                        }
                         elements.push(Element::BackRef(n));
                         i += 2;
                         continue;
+                    }
+                    c @ (b'<' | b'>') => {
+                        return Err(format!("\\{} is not supported", c as char));
                     }
                     _ => {
                         // \X is literal X (handles \., \*, \[, \\, etc.)
@@ -220,7 +268,7 @@ impl Regex {
             }
 
             // Parse one atom.
-            let (atom, next) = parse_atom(pattern, i);
+            let (atom, next) = parse_atom(pattern, i)?;
             i = next;
 
             // If followed by *, wrap in Star; otherwise One.
@@ -232,7 +280,10 @@ impl Regex {
             }
         }
 
-        Regex { elements }
+        if !group_stack.is_empty() {
+            return Err("unmatched \\(".to_string());
+        }
+        Ok(Regex { elements })
     }
 
     // ── Matcher ──────────────────────────────────────────────
@@ -387,12 +438,12 @@ impl Regex {
 
 /// Parse one atom starting at position `i` in the pattern.
 /// Returns the atom and the index just past it.
-fn parse_atom(pattern: &[u8], i: usize) -> (Atom, usize) {
-    match pattern[i] {
+fn parse_atom(pattern: &[u8], i: usize) -> Result<(Atom, usize), String> {
+    Ok(match pattern[i] {
         b'.' => (Atom::Dot, i + 1),
-        b'[' => parse_bracket(pattern, i),
+        b'[' => parse_bracket(pattern, i)?,
         _ => parse_literal(pattern, i),
-    }
+    })
 }
 
 /// Take the whole character at position `i` as a literal.
@@ -418,7 +469,7 @@ fn parse_literal(pattern: &[u8], i: usize) -> (Atom, usize) {
 /// question this engine doesn't take on; a multi-byte endpoint falls
 /// through to being parsed as its own literal member instead, with
 /// the `-` as another literal member.
-fn parse_bracket(pattern: &[u8], start: usize) -> (Atom, usize) {
+fn parse_bracket(pattern: &[u8], start: usize) -> Result<(Atom, usize), String> {
     let mut i = start + 1; // skip '['
 
     let negated = if i < pattern.len() && pattern[i] == b'^' {
@@ -447,6 +498,9 @@ fn parse_bracket(pattern: &[u8], start: usize) -> (Atom, usize) {
         {
             let lo = pattern[i];
             let hi = pattern[i + 2];
+            if lo > hi {
+                return Err(format!("invalid range: {}-{}", lo as char, hi as char));
+            }
             for c in lo..=hi {
                 members.push(vec![c]);
             }
@@ -458,12 +512,10 @@ fn parse_bracket(pattern: &[u8], start: usize) -> (Atom, usize) {
         }
     }
 
-    // Skip the closing ].
-    if i < pattern.len() {
-        i += 1;
+    if i == pattern.len() {
+        return Err("unmatched [".to_string());
     }
-
-    (Atom::Class { negated, members }, i)
+    Ok((Atom::Class { negated, members }, i + 1))
 }
 
 /// Does `atom` match at the front of `text`? Returns the number of
@@ -568,9 +620,13 @@ pub fn expand_replacement(replacement: &[u8], m: &Match, text: &[u8]) -> Vec<u8>
 mod tests {
     use super::*;
 
+    fn compile(pattern: &[u8]) -> Regex {
+        Regex::compile(pattern).unwrap()
+    }
+
     // Helper: compile and check for any match.
     fn has_match(pattern: &[u8], text: &[u8]) -> bool {
-        Regex::compile(pattern).find(text).is_some()
+        compile(pattern).find(text).is_some()
     }
 
     // ── Step 1 tests ─────────────────────────────────────────
@@ -621,10 +677,10 @@ mod tests {
 
     #[test]
     fn star_repeats_a_whole_multi_byte_character() {
-        let m = Regex::compile("é*".as_bytes()).find("ééa".as_bytes());
+        let m = compile("é*".as_bytes()).find("ééa".as_bytes());
         assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 4)));
         // è shares its first byte with é.
-        let m = Regex::compile("é*".as_bytes()).find("è".as_bytes());
+        let m = compile("é*".as_bytes()).find("è".as_bytes());
         assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 0)));
         assert!(has_match("^xé*y$".as_bytes(), b"xy"));
     }
@@ -637,7 +693,7 @@ mod tests {
         // character, so it needs "." to consume all of é's two
         // bytes as a single unit, not just the first.
         assert!(has_match(b"caf.", b"caf\xc3\xa9")); // café
-        let m = Regex::compile(b"caf.").find(b"caf\xc3\xa9").unwrap();
+        let m = compile(b"caf.").find(b"caf\xc3\xa9").unwrap();
         assert_eq!(m.end - m.start, 5); // 3 ASCII bytes + 2-byte é
     }
 
@@ -656,7 +712,7 @@ mod tests {
         // Reproduces the ed compatibility check from issue #10: "."
         // must find four matches in café (four characters), not five
         // (its byte count).
-        let re = Regex::compile(b".");
+        let re = compile(b".");
         let text = "café".as_bytes();
         let mut pos = 0;
         let mut count = 0;
@@ -692,7 +748,7 @@ mod tests {
         // character boundary, not step through its bytes one at a
         // time on the way there.
         let text = "\u{20ac}zzy"; // "€zzy"
-        let m = Regex::compile(b"..y").find(text.as_bytes()).unwrap();
+        let m = compile(b"..y").find(text.as_bytes()).unwrap();
         assert_eq!((m.start, m.end), (3, 6)); // "zzy", after the 3-byte €
     }
 
@@ -872,7 +928,7 @@ mod tests {
         // [^x] on café's é must reject by skipping the *whole*
         // 2-byte character, not the "not x" single byte \xc3 with
         // \xa9 left dangling for the next atom to trip over.
-        let m = Regex::compile(b"[^x]").find("é".as_bytes()).unwrap();
+        let m = compile(b"[^x]").find("é".as_bytes()).unwrap();
         assert_eq!((m.start, m.end), (0, 2));
     }
 
@@ -913,35 +969,35 @@ mod tests {
 
     #[test]
     fn position_at_start() {
-        let m = Regex::compile(b"abc").find(b"abcdef").unwrap();
+        let m = compile(b"abc").find(b"abcdef").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
 
     #[test]
     fn position_in_middle() {
-        let m = Regex::compile(b"abc").find(b"xabcy").unwrap();
+        let m = compile(b"abc").find(b"xabcy").unwrap();
         assert_eq!(m.start, 1);
         assert_eq!(m.end, 4);
     }
 
     #[test]
     fn position_dot_star() {
-        let m = Regex::compile(b".*").find(b"hello").unwrap();
+        let m = compile(b".*").find(b"hello").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 5);
     }
 
     #[test]
     fn position_anchored_dot_star() {
-        let m = Regex::compile(b"^.*$").find(b"hello").unwrap();
+        let m = compile(b"^.*$").find(b"hello").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 5);
     }
 
     #[test]
     fn position_digits() {
-        let m = Regex::compile(b"[0-9][0-9]*").find(b"abc123def").unwrap();
+        let m = compile(b"[0-9][0-9]*").find(b"abc123def").unwrap();
         assert_eq!(m.start, 3);
         assert_eq!(m.end, 6);
     }
@@ -950,7 +1006,7 @@ mod tests {
 
     #[test]
     fn star_is_greedy_unanchored() {
-        let m = Regex::compile(b"a*").find(b"aaa").unwrap();
+        let m = compile(b"a*").find(b"aaa").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
@@ -958,14 +1014,14 @@ mod tests {
     #[test]
     fn star_backs_off_for_trailing_atom() {
         // .* must back off so the trailing 'c' can match
-        let m = Regex::compile(b".*c").find(b"abcabc").unwrap();
+        let m = compile(b".*c").find(b"abcabc").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 6);
     }
 
     #[test]
     fn star_greedy_with_class() {
-        let m = Regex::compile(b"[0-9]*").find(b"123abc").unwrap();
+        let m = compile(b"[0-9]*").find(b"123abc").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
@@ -973,26 +1029,26 @@ mod tests {
     #[test]
     fn star_followed_by_literal_backs_off() {
         // a*ab needs star to give up one 'a' so the literal 'a' can match
-        let m = Regex::compile(b"a*ab").find(b"aaab").unwrap();
+        let m = compile(b"a*ab").find(b"aaab").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 4);
     }
 
     #[test]
     fn position_no_match() {
-        assert!(Regex::compile(b"xyz").find(b"hello").is_none());
+        assert!(compile(b"xyz").find(b"hello").is_none());
     }
 
     #[test]
     fn position_empty_match() {
-        let m = Regex::compile(b"").find(b"hello").unwrap();
+        let m = compile(b"").find(b"hello").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 0);
     }
 
     #[test]
     fn position_dollar() {
-        let m = Regex::compile(b"abc$").find(b"xabc").unwrap();
+        let m = compile(b"abc$").find(b"xabc").unwrap();
         assert_eq!(m.start, 1);
         assert_eq!(m.end, 4);
     }
@@ -1001,7 +1057,7 @@ mod tests {
 
     #[test]
     fn group_simple() {
-        let m = Regex::compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
         assert_eq!(m.group(1), Some((0, 3)));
@@ -1009,58 +1065,56 @@ mod tests {
 
     #[test]
     fn group_in_context() {
-        let m = Regex::compile(b"^x\\(abc\\)y$").find(b"xabcy").unwrap();
+        let m = compile(b"^x\\(abc\\)y$").find(b"xabcy").unwrap();
         assert_eq!(m.group(1), Some((1, 4)));
     }
 
     #[test]
     fn group_two_groups() {
-        let m = Regex::compile(b"^\\(ab\\)\\(cd\\)$").find(b"abcd").unwrap();
+        let m = compile(b"^\\(ab\\)\\(cd\\)$").find(b"abcd").unwrap();
         assert_eq!(m.group(1), Some((0, 2)));
         assert_eq!(m.group(2), Some((2, 4)));
     }
 
     #[test]
     fn group_nested() {
-        let m = Regex::compile(b"^\\(\\(ab\\)cd\\)$").find(b"abcd").unwrap();
+        let m = compile(b"^\\(\\(ab\\)cd\\)$").find(b"abcd").unwrap();
         assert_eq!(m.group(1), Some((0, 4)));
         assert_eq!(m.group(2), Some((0, 2)));
     }
 
     #[test]
     fn group_with_dot() {
-        let m = Regex::compile(b"^\\(.\\)$").find(b"x").unwrap();
+        let m = compile(b"^\\(.\\)$").find(b"x").unwrap();
         assert_eq!(m.group(1), Some((0, 1)));
     }
 
     #[test]
     fn group_with_class() {
-        let m = Regex::compile(b"^\\([a-z][a-z]*\\)$")
-            .find(b"hello")
-            .unwrap();
+        let m = compile(b"^\\([a-z][a-z]*\\)$").find(b"hello").unwrap();
         assert_eq!(m.group(1), Some((0, 5)));
     }
 
     #[test]
     fn group_no_match_returns_none() {
-        assert!(Regex::compile(b"\\(abc\\)").find(b"xyz").is_none());
+        assert!(compile(b"\\(abc\\)").find(b"xyz").is_none());
     }
 
     #[test]
     fn group_uncaptured_returns_none() {
-        let m = Regex::compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
         assert_eq!(m.group(2), None);
     }
 
     #[test]
     fn group_zero_returns_none() {
-        let m = Regex::compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
         assert_eq!(m.group(0), None);
     }
 
     #[test]
     fn group_ten_returns_none() {
-        let m = Regex::compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
         assert_eq!(m.group(10), None);
     }
 
@@ -1106,17 +1160,14 @@ mod tests {
     #[test]
     fn backref_two_groups() {
         // \(a\)\(b\)\2\1 matches "abba"
-        let m = Regex::compile(b"^\\(a\\)\\(b\\)\\2\\1$")
-            .find(b"abba")
-            .unwrap();
+        let m = compile(b"^\\(a\\)\\(b\\)\\2\\1$").find(b"abba").unwrap();
         assert_eq!(m.group(1), Some((0, 1)));
         assert_eq!(m.group(2), Some((1, 2)));
     }
 
     #[test]
-    fn backref_to_uncaptured_fails() {
-        // \1 with no group should fail to match
-        assert!(!has_match(b"^\\1$", b"anything"));
+    fn backref_to_a_missing_group_is_an_error() {
+        assert!(Regex::compile(b"\\1").is_err());
     }
 
     #[test]
@@ -1142,35 +1193,35 @@ mod tests {
     #[test]
     fn replace_literal() {
         let text = b"hello world";
-        let m = Regex::compile(b"world").find(text).unwrap();
+        let m = compile(b"world").find(text).unwrap();
         assert_eq!(expand_replacement(b"earth", &m, text), b"earth");
     }
 
     #[test]
     fn replace_ampersand_whole_match() {
         let text = b"hello world";
-        let m = Regex::compile(b"world").find(text).unwrap();
+        let m = compile(b"world").find(text).unwrap();
         assert_eq!(expand_replacement(b"[&]", &m, text), b"[world]");
     }
 
     #[test]
     fn replace_escaped_ampersand() {
         let text = b"hello";
-        let m = Regex::compile(b"hello").find(text).unwrap();
+        let m = compile(b"hello").find(text).unwrap();
         assert_eq!(expand_replacement(b"\\&", &m, text), b"&");
     }
 
     #[test]
     fn replace_backref_group() {
         let text = b"abcd";
-        let m = Regex::compile(b"^\\(ab\\)\\(cd\\)$").find(text).unwrap();
+        let m = compile(b"^\\(ab\\)\\(cd\\)$").find(text).unwrap();
         assert_eq!(expand_replacement(b"\\2-\\1", &m, text), b"cd-ab");
     }
 
     #[test]
     fn replace_backref_uncaptured_vanishes() {
         let text = b"abc";
-        let m = Regex::compile(b"^\\(abc\\)$").find(text).unwrap();
+        let m = compile(b"^\\(abc\\)$").find(text).unwrap();
         // \2 was never captured, so it expands to nothing
         assert_eq!(expand_replacement(b"\\1-\\2", &m, text), b"abc-");
     }
@@ -1178,14 +1229,14 @@ mod tests {
     #[test]
     fn replace_escaped_backslash() {
         let text = b"hello";
-        let m = Regex::compile(b"hello").find(text).unwrap();
+        let m = compile(b"hello").find(text).unwrap();
         assert_eq!(expand_replacement(b"a\\\\b", &m, text), b"a\\b");
     }
 
     #[test]
     fn replace_ampersand_with_groups() {
         let text = b"xabcy";
-        let m = Regex::compile(b"x\\(abc\\)y").find(text).unwrap();
+        let m = compile(b"x\\(abc\\)y").find(text).unwrap();
         // & is the whole match "xabcy", \1 is just "abc"
         assert_eq!(expand_replacement(b"&-\\1", &m, text), b"xabcy-abc");
     }
@@ -1234,7 +1285,7 @@ mod tests {
     #[test]
     fn replace_octal_escape_inserts_byte() {
         let text = b"foo bar";
-        let m = Regex::compile(b" ").find(text).unwrap();
+        let m = compile(b" ").find(text).unwrap();
         // \037 = 0x1F (US)
         assert_eq!(expand_replacement(b"\\037", &m, text), b"\x1f");
     }
@@ -1242,7 +1293,7 @@ mod tests {
     #[test]
     fn replace_octal_among_other_specials() {
         let text = b"foo bar";
-        let m = Regex::compile(b"foo \\(bar\\)").find(text).unwrap();
+        let m = compile(b"foo \\(bar\\)").find(text).unwrap();
         // & captures "foo bar"; \037 inserts US; \1 inserts "bar"
         assert_eq!(
             expand_replacement(b"&\\037\\1", &m, text),
@@ -1258,9 +1309,7 @@ mod tests {
         // part in the match rather than panicking on Caps' ninth slot.
         let text = b"abcdefghij";
         let pat = b"\\(a\\)\\(b\\)\\(c\\)\\(d\\)\\(e\\)\\(f\\)\\(g\\)\\(h\\)\\(i\\)\\(j\\)";
-        let m = Regex::compile(pat)
-            .find(text)
-            .expect("pattern should match");
+        let m = compile(pat).find(text).expect("pattern should match");
         assert_eq!((m.start, m.end), (0, 10));
         assert_eq!(m.group(9), Some((8, 9)));
         assert_eq!(m.group(10), None);
@@ -1270,6 +1319,6 @@ mod tests {
     fn many_groups_do_not_panic() {
         let text = b"aaaaaaaaaaaaaaa";
         let pat = b"\\(a\\)".repeat(15);
-        assert!(Regex::compile(&pat).find(text).is_some());
+        assert!(compile(&pat).find(text).is_some());
     }
 }
