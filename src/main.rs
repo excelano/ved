@@ -1092,16 +1092,9 @@ fn edit_shell_output(buf: &mut Buffer, input: &str) -> Action {
 fn run_read(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
     let filename_arg = args.trim_start();
 
-    // Resolve the insertion point (default: end of buffer).
-    let after = if buf.is_empty() {
-        0
-    } else if spec.is_empty() {
-        buf.len()
-    } else {
-        match spec.resolve(buf) {
-            Ok(r) => r.end,
-            Err(e) => return Action::Error(e),
-        }
+    let after = match spec.resolve_target_or_last(buf) {
+        Ok(n) => n,
+        Err(e) => return Action::Error(e),
     };
 
     if let Some(input) = filename_arg.strip_prefix('!') {

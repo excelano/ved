@@ -314,3 +314,23 @@ fn s_without_its_closing_delimiter_prints_the_line() {
         assert_eq!(r.stdout, format!("{count}x\n\n"));
     }
 }
+
+#[test]
+fn r_checks_its_address_in_an_empty_buffer() {
+    for address in ["1", "2,3", "/x/"] {
+        let script = format!("{address}r !echo x\n,p\nQ\n");
+        let r = run(&["-s"], "", &script);
+        assert_eq!(r.status, 1, "{address}");
+        assert!(!r.stdout.lines().any(|line| line == "x"), "{address}");
+    }
+    for address in ["", "0", "$", "."] {
+        let r = run(&["-s"], "", &format!("{address}r !echo x\n,p\nQ\n"));
+        assert_eq!(r.stdout.replace('\r', ""), "x\n", "{address}");
+    }
+}
+
+#[test]
+fn r_reads_above_the_first_line_at_address_0() {
+    let r = run(&["-s"], "a\nb\n", "0r !echo x\n.=\n,p\nQ\n");
+    assert_eq!(r.stdout.replace('\r', ""), "1\nx\na\nb\n");
+}
