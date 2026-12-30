@@ -330,6 +330,7 @@ impl Messages {
 /// follows. Each command knows its own default for an empty spec
 /// (most default to the current line).
 fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
+    buf.begin_command();
     match run_command(cmd, buf) {
         Action::NothingSubstituted => Action::Error("no match".to_string()),
         action => action,
@@ -419,6 +420,15 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
         "h" => return Action::ExplainLastError,
         "H" => return Action::ToggleErrorExplanations,
         "help" => return run_help(),
+        "u" | "undo" => {
+            return if !spec.is_empty() {
+                Action::Error("u takes no address".to_string())
+            } else if buf.undo() {
+                Action::Confirm("undid the last change".to_string())
+            } else {
+                Action::Error("nothing to undo".to_string())
+            };
+        }
         "Q" => return Action::ForceQuit,
         _ => {}
     }
@@ -515,8 +525,12 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
 
     // A global command has no input loop. Reject it before moving dot
     // or letting change delete the addressed lines.
-    if let Ok((_, "a" | "append" | "i" | "insert" | "c" | "change")) = Spec::parse(cmd) {
-        return Action::Error("cannot use a, i, or c inside g or v".to_string());
+    match Spec::parse(cmd) {
+        Ok((_, "a" | "append" | "i" | "insert" | "c" | "change")) => {
+            return Action::Error("cannot use a, i, or c inside g or v".to_string());
+        }
+        Ok((_, "u" | "undo")) => return Action::Error("cannot use u inside g or v".to_string()),
+        _ => {}
     }
 
     // Resolve the address range (default: whole buffer). An address can
@@ -536,6 +550,7 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     // leaves it in place. A line that a command moves or changes loses
     // its mark and is not visited, as in ed.
     buf.clear_marks();
+    buf.forget_undo();
     for n in range.start..=range.end {
         let line = buf.line(n).unwrap_or_default();
         match re.find(line.as_bytes()) {
@@ -618,6 +633,7 @@ ved commands (addresses shown in brackets are optional):
   E [file]              Replace the buffer with file, discarding changes
   q, quit               Quit (warns if buffer modified, repeat to force)
   Q                     Quit, discarding changes
+  u, undo               Undo the last change; again, redo it
   [$]=                  Print the addressed line number
   h                     Explain the last error
   H                     Turn error explanations off or on
@@ -2249,6 +2265,91 @@ mod tests {
         let mut buf = buf_with(&["a", "b"]);
         let act = dispatch("1m99", &mut buf);
         assert!(matches!(act, Action::Error(_)));
+    }
+
+    // ── u (undo) command ─────────────────────────────────────
+
+    #[test]
+    fn undo_reverses_each_command_that_changes_the_buffer() {
+        for cmd in [
+            "1d",
+            "1,2j",
+            "3m0",
+            "1t.",
+            "s/b/X/",
+            "g/./s/$/x/",
+            "v/b/d",
+            "g/[ab]/m$",
+        ] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            buf.set_current(2);
+            dispatch(cmd, &mut buf);
+            let changed: Vec<String> = lines_of(&buf).iter().map(|l| l.to_string()).collect();
+            assert_ne!(changed, ["a", "b", "c"], "{cmd}");
+            let current = buf.current();
+
+            assert!(
+                matches!(dispatch("u", &mut buf), Action::Confirm(_)),
+                "{cmd}"
+            );
+            assert_eq!(lines_of(&buf), ["a", "b", "c"], "{cmd}");
+            assert_eq!(buf.current(), 2, "{cmd}");
+
+            dispatch("undo", &mut buf);
+            assert_eq!(lines_of(&buf), changed, "a second undo redoes {cmd}");
+            assert_eq!(buf.current(), current, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn undo_skips_commands_that_changed_nothing() {
+        let mut buf = buf_with(&["a", "b", "c"]);
+        dispatch("1d", &mut buf);
+        for cmd in ["p", "s/zip/X/", "9d", "=", "a"] {
+            dispatch(cmd, &mut buf);
+        }
+        dispatch("u", &mut buf);
+        assert_eq!(lines_of(&buf), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn undo_after_a_global_that_changed_nothing_is_an_error() {
+        // POSIX: u then has no effect.
+        let mut buf = buf_with(&["a", "b", "c"]);
+        dispatch("1d", &mut buf);
+        dispatch("g/b/p", &mut buf);
+        let act = dispatch("u", &mut buf);
+        assert!(matches!(act, Action::Error(msg) if msg == "nothing to undo"));
+        assert_eq!(lines_of(&buf), ["b", "c"]);
+    }
+
+    #[test]
+    fn undo_needs_a_change_and_takes_no_address() {
+        let mut buf = buf_with(&["a"]);
+        assert!(matches!(dispatch("u", &mut buf), Action::Error(_)));
+        dispatch("s/a/b/", &mut buf);
+        let act = dispatch("1u", &mut buf);
+        assert!(matches!(act, Action::Error(msg) if msg == "u takes no address"));
+        let act = dispatch("g/./u", &mut buf);
+        assert!(matches!(act, Action::Error(_)));
+        assert_eq!(lines_of(&buf), ["b"]);
+    }
+
+    #[test]
+    fn undo_knows_whether_the_buffer_matches_the_file() {
+        let path = temp_path("undo");
+        let write = format!("w {}", path.to_str().unwrap());
+        let mut buf = buf_with(&["a", "b"]);
+        dispatch(&write, &mut buf);
+        dispatch("1d", &mut buf);
+        dispatch("u", &mut buf);
+        assert!(!buf.is_modified(), "back to what was written");
+        dispatch("u", &mut buf);
+        assert!(buf.is_modified());
+        dispatch("w", &mut buf);
+        dispatch("u", &mut buf);
+        assert!(buf.is_modified(), "the file has the change that was undone");
+        std::fs::remove_file(&path).unwrap();
     }
 
     // ── t (transfer/copy) command ────────────────────────────

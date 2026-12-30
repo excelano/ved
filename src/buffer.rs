@@ -36,9 +36,26 @@ pub struct Substitution {
     pub global: bool,
 }
 
+#[derive(Clone)]
 struct Line {
     text: String,
     marked: bool,
+}
+
+/// A change to the lines: `inserted` lines now at the 0-indexed position
+/// `at` took the place of `removed`.
+struct Edit {
+    at: usize,
+    inserted: usize,
+    removed: Vec<Line>,
+}
+
+/// What one command did to the buffer, with the current line and the
+/// modified flag as they were before it.
+struct Change {
+    edits: Vec<Edit>,
+    current: usize,
+    modified: bool,
 }
 
 pub struct Buffer {
@@ -55,6 +72,10 @@ pub struct Buffer {
     // The last pattern an address, `s`, `g` or `v` used, which an empty
     // pattern stands for.
     last_pattern: Option<Rc<Regex>>,
+    // The current line when the running command began, until it makes
+    // its first edit.
+    unchanged_since: Option<usize>,
+    last_change: Option<Change>,
 }
 
 impl Buffer {
@@ -67,6 +88,8 @@ impl Buffer {
             filename: None,
             last_subst: None,
             last_pattern: None,
+            unchanged_since: None,
+            last_change: None,
         }
     }
 
@@ -89,20 +112,71 @@ impl Buffer {
         self.current = n;
     }
 
+    /// Note that a command is about to run, so that everything it does,
+    /// including the text it reads, is undone as one change.
+    pub fn begin_command(&mut self) {
+        self.unchanged_since = Some(self.current);
+    }
+
+    /// Put `new` in place of the `count` lines at the 0-indexed position
+    /// `at`, and record the edit for undo. Every change goes through here.
+    fn splice(&mut self, at: usize, count: usize, new: Vec<Line>) {
+        if let Some(current) = self.unchanged_since.take() {
+            self.last_change = Some(Change {
+                edits: Vec::new(),
+                current,
+                modified: self.modified,
+            });
+        }
+        let inserted = new.len();
+        let removed: Vec<Line> = self.lines.splice(at..at + count, new).collect();
+        self.modified = true;
+        let Some(change) = &mut self.last_change else {
+            return;
+        };
+        match change.edits.last_mut() {
+            // Lines added one after another are one edit.
+            Some(last) if count == 0 && at == last.at + last.inserted => last.inserted += inserted,
+            _ => change.edits.push(Edit {
+                at,
+                inserted,
+                removed,
+            }),
+        }
+    }
+
+    /// Reverse the last change, which makes the reversal the last change,
+    /// so that a second undo redoes it. Returns false if there is no
+    /// change to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(change) = self.last_change.take() else {
+            return false;
+        };
+        self.unchanged_since = Some(self.current);
+        for edit in change.edits.into_iter().rev() {
+            self.splice(edit.at, edit.inserted, edit.removed);
+        }
+        self.current = change.current;
+        self.modified = change.modified;
+        self.clear_marks();
+        true
+    }
+
+    pub fn forget_undo(&mut self) {
+        self.last_change = None;
+    }
+
     /// Insert `line` after 1-indexed position `after`. `after = 0`
     /// means insert at the very start of the buffer (the case when
     /// you run `a` on an empty buffer). Updates current to the
     /// newly inserted line.
     pub fn append_after(&mut self, after: usize, line: String) {
-        self.lines.insert(
-            after,
-            Line {
-                text: line,
-                marked: false,
-            },
-        );
+        let line = Line {
+            text: line,
+            marked: false,
+        };
+        self.splice(after, 0, vec![line]);
         self.current = after + 1;
-        self.modified = true;
     }
 
     /// Fetch a line by 1-indexed position. Returns None if the
@@ -111,7 +185,7 @@ impl Buffer {
         if n == 0 || n > self.lines.len() {
             None
         } else {
-            Some(self.lines[n - 1].text.as_str())
+            Some(&self.lines[n - 1].text)
         }
     }
 
@@ -124,6 +198,9 @@ impl Buffer {
     /// buffer still differs from any single file on disk.
     pub fn mark_saved(&mut self) {
         self.modified = false;
+        if let Some(change) = &mut self.last_change {
+            change.modified = true;
+        }
     }
 
     pub fn filename(&self) -> Option<&str> {
@@ -137,11 +214,11 @@ impl Buffer {
     /// Replace the content of 1-indexed line `n`, which clears its
     /// mark. Sets the buffer as modified. Panics if `n` is out of range.
     pub fn replace_line(&mut self, n: usize, content: String) {
-        self.lines[n - 1] = Line {
+        let line = Line {
             text: content,
             marked: false,
         };
-        self.modified = true;
+        self.splice(n - 1, 1, vec![line]);
     }
 
     /// The last `s/re/new/` parsed, which a bare `s` repeats.
@@ -183,9 +260,8 @@ impl Buffer {
     /// Updates current to the line after the deleted range, or the
     /// new last line, or 0 if the buffer is now empty.
     pub fn delete_range(&mut self, start: usize, end: usize) {
-        self.lines.drain((start - 1)..end);
+        self.splice(start - 1, end + 1 - start, Vec::new());
         self.first_mark = self.first_mark.min(start - 1);
-        self.modified = true;
         if self.lines.is_empty() {
             self.current = 0;
         } else if start <= self.lines.len() {
@@ -199,18 +275,18 @@ impl Buffer {
     /// outside the range. The moved lines lose their marks. Returns the
     /// new 1-indexed position of the first moved line.
     pub fn move_range(&mut self, start: usize, end: usize, after: usize) -> usize {
-        let mut block: Vec<Line> = self.lines.drain((start - 1)..end).collect();
+        let mut block = self.lines[start - 1..end].to_vec();
         for line in &mut block {
             line.marked = false;
         }
         let count = block.len();
+        self.splice(start - 1, count, Vec::new());
         let at = if after > end { after - count } else { after };
         if after > end {
             // Lines below the block moved up into its place.
             self.first_mark = self.first_mark.min(start - 1);
         }
-        self.lines.splice(at..at, block);
-        self.modified = true;
+        self.splice(at, 0, block);
         at + 1
     }
 

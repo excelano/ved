@@ -134,6 +134,21 @@ warns and leaves the editor open; repeat it to quit without saving.
 .B Q
 quits without warning.
 .TP
+.B u
+Undo the last command that changed the buffer, or redo it if
+.B u
+was the last such command.
+Everything a
+.B g
+or
+.B v
+command did is undone at once.
+After a
+.B g
+or
+.B v
+that changed nothing, there is nothing to undo.
+.TP
 .B =
 Print the number of the addressed line, or of the last line if no address
 is given.
@@ -160,9 +175,7 @@ and
 .B quit
 are extensions.
 .IP \(bu 2
-The POSIX commands for undo
-.RB ( u ),
-setting marks
+The POSIX commands for setting marks
 .RB ( k ),
 showing or changing the remembered filename
 .RB ( f ),

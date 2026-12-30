@@ -183,6 +183,24 @@ fn a_global_that_selects_nothing_is_silent_and_succeeds() {
 }
 
 #[test]
+fn undo_takes_back_all_the_text_one_command_entered() {
+    let r = run(
+        &["-s"],
+        "a\nb\n",
+        "1a\nx\ny\n.\nu\n,p\nu\n2c\nz\n.\nu\n,n\nw\nq\n",
+    );
+    assert_eq!(r.stdout, "a\nb\n1\ta\n2\tx\n3\ty\n4\tb\n");
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn undoing_a_change_that_was_written_makes_q_warn() {
+    let r = run(&["-s"], "a\nb\n", "1d\nw\nu\nq\nq\n");
+    assert_eq!(r.stdout, "? warning: buffer modified\n");
+    assert_eq!(r.file, "b\n");
+}
+
+#[test]
 fn a_substitute_that_misses_inside_g_does_not_fail_the_script() {
     let r = run(&["-s"], "ax\nab\n", "g/a/s/b/X/p\nw\nq\n");
     assert_eq!(r.stdout, "aX\n");
