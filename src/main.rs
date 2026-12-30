@@ -533,8 +533,9 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     };
 
     // Mark every matching line, then visit the marks. A mark belongs to
-    // its line, so a command that inserts, deletes or moves lines
-    // leaves the remaining marks on the lines they were set on.
+    // its line, so a command that inserts, deletes or moves other lines
+    // leaves it in place. A line that a command moves or changes loses
+    // its mark and is not visited, as in ed.
     buf.clear_marks();
     for n in range.start..=range.end {
         if let Some(line) = buf.line(n)
@@ -1618,12 +1619,45 @@ mod tests {
     }
 
     #[test]
-    fn move_carries_a_marked_line_with_it() {
+    fn global_skips_selected_lines_that_an_earlier_step_moved_or_changed() {
+        for (cmd, expected) in [
+            ("g/[ab]/1,2m$", ["c", "d", "a", "b"]),
+            ("g/./2,3m0", ["c", "a", "b", "d"]),
+            ("g/./.,$s/$/x/", ["ax", "bx", "cx", "dx"]),
+            ("v/a/2,$s/$/y/", ["a", "by", "cy", "dy"]),
+        ] {
+            let mut buf = buf_with(&["a", "b", "c", "d"]);
+            dispatch(cmd, &mut buf);
+            assert_eq!(lines_of(&buf), expected, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn global_still_visits_selected_lines_that_a_substitute_missed() {
+        let mut buf = buf_with(&["a", "b", "c"]);
+        dispatch("g/[ab]/1,2s/a/ax/", &mut buf);
+        assert_eq!(lines_of(&buf), ["axx", "b", "c"]);
+    }
+
+    #[test]
+    fn moving_or_replacing_a_line_clears_its_mark() {
         let mut buf = buf_with(&["a", "b", "c"]);
         buf.set_mark(3, true);
         dispatch("3m0", &mut buf);
-        assert_eq!(lines_of(&buf), ["c", "a", "b"]);
-        assert_eq!(buf.take_mark(), Some(1));
+        assert_eq!(buf.take_mark(), None);
+        buf.set_mark(2, true);
+        dispatch("2s/a/x/", &mut buf);
+        assert_eq!(buf.take_mark(), None);
+    }
+
+    #[test]
+    fn a_mark_stays_on_its_line_when_others_move_past_it() {
+        for (cmd, at) in [("1m$", 1), ("3m0", 3)] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            buf.set_mark(2, true);
+            dispatch(cmd, &mut buf);
+            assert_eq!(buf.take_mark(), Some(at), "{cmd}");
+        }
     }
 
     #[test]

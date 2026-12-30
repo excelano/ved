@@ -16,7 +16,7 @@
 // Each line carries a mark for `g` and `v`, which mark the lines that
 // match and then visit them. A mark is attached to its line, not its
 // number, so it moves when lines are inserted, deleted or moved above it
-// and disappears when its line is deleted.
+// and disappears when its line is deleted, moved or changed.
 //
 // `filename` remembers the last filename used by `w`, so a bare `w`
 // after `w foo.txt` writes back to foo.txt. Slice 11 will also set
@@ -131,10 +131,13 @@ impl Buffer {
         self.filename = Some(name);
     }
 
-    /// Replace the content of 1-indexed line `n`. Marks the buffer
-    /// as modified. Panics if `n` is out of range.
+    /// Replace the content of 1-indexed line `n`, which clears its
+    /// mark. Sets the buffer as modified. Panics if `n` is out of range.
     pub fn replace_line(&mut self, n: usize, content: String) {
-        self.lines[n - 1].text = content;
+        self.lines[n - 1] = Line {
+            text: content,
+            marked: false,
+        };
         self.modified = true;
     }
 
@@ -185,16 +188,18 @@ impl Buffer {
     }
 
     /// Move lines `start..=end` to after line `after`, which must be
-    /// `end` or lie outside the range. Marks move with their lines.
+    /// `end` or lie outside the range. The moved lines lose their marks.
     /// Returns the new 1-indexed position of the first moved line.
     pub fn move_range(&mut self, start: usize, end: usize, after: usize) -> usize {
-        let block: Vec<Line> = self.lines.drain((start - 1)..end).collect();
+        let mut block: Vec<Line> = self.lines.drain((start - 1)..end).collect();
+        for line in &mut block {
+            line.marked = false;
+        }
         let count = block.len();
         let at = if after >= end { after - count } else { after };
-        if block.iter().any(|l| l.marked) || after > end {
-            // A marked line moved, or lines below the block moved up
-            // into its place.
-            self.first_mark = self.first_mark.min(at.min(start - 1));
+        if after > end {
+            // Lines below the block moved up into its place.
+            self.first_mark = self.first_mark.min(start - 1);
         }
         self.lines.splice(at..at, block);
         self.modified = true;
