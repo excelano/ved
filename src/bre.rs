@@ -28,18 +28,12 @@
 // Author: David M. Anderson
 // Built with AI assistance (Claude, Anthropic)
 
-/// One matchable thing: a literal byte, any-character wildcard, or
-/// a bracket character class.
-///
-/// `Literal` matches exactly one byte — correct for both ASCII and
-/// multi-byte UTF-8, since a multi-byte pattern character compiles
-/// to one `Literal` per byte, consumed in lockstep with the matching
-/// bytes in the text. `Dot` and `Class` are the two atoms that used
-/// to assume one byte was one character; they now consume a whole
-/// UTF-8 sequence (see `atom_width`).
+/// One matchable thing: a literal character, any-character wildcard,
+/// or a bracket character class. Each consumes one whole character,
+/// however many bytes its UTF-8 form has.
 #[derive(Debug)]
 enum Atom {
-    Literal(u8),
+    Literal(Vec<u8>),
     Dot,
     Class {
         negated: bool,
@@ -179,7 +173,7 @@ impl Regex {
                     && (b'0'..=b'7').contains(&pattern[i + 3])
                 {
                     let byte = (pattern[i + 2] - b'0') * 8 + (pattern[i + 3] - b'0');
-                    let atom = Atom::Literal(byte);
+                    let atom = Atom::Literal(vec![byte]);
                     i += 4;
                     if i < pattern.len() && pattern[i] == b'*' {
                         elements.push(Element::Star(atom));
@@ -210,10 +204,10 @@ impl Regex {
                         i += 2;
                         continue;
                     }
-                    c => {
+                    _ => {
                         // \X is literal X (handles \., \*, \[, \\, etc.)
-                        let atom = Atom::Literal(c);
-                        i += 2;
+                        let (atom, next) = parse_literal(pattern, i + 1);
+                        i = next;
                         if i < pattern.len() && pattern[i] == b'*' {
                             elements.push(Element::Star(atom));
                             i += 1;
@@ -397,8 +391,14 @@ fn parse_atom(pattern: &[u8], i: usize) -> (Atom, usize) {
     match pattern[i] {
         b'.' => (Atom::Dot, i + 1),
         b'[' => parse_bracket(pattern, i),
-        c => (Atom::Literal(c), i + 1),
+        _ => parse_literal(pattern, i),
     }
+}
+
+/// Take the whole character at position `i` as a literal.
+fn parse_literal(pattern: &[u8], i: usize) -> (Atom, usize) {
+    let next = i + char_width(&pattern[i..]);
+    (Atom::Literal(pattern[i..next].to_vec()), next)
 }
 
 /// Parse a bracket expression starting at the `[` at position
@@ -469,8 +469,7 @@ fn parse_bracket(pattern: &[u8], start: usize) -> (Atom, usize) {
 /// Does `atom` match at the front of `text`? Returns the number of
 /// bytes consumed on a match, or `None`.
 ///
-/// `Literal` matches its one byte exactly, unchanged from before.
-/// `Dot` consumes one whole character. `Class` consumes exactly the
+/// `Literal` matches its one character. `Dot` consumes one whole character. `Class` consumes exactly the
 /// matched member's byte length when a member matches; when none
 /// does (the case that fires for a negated class), it consumes one
 /// whole character, same as `Dot` — "not in this class" means "any
@@ -480,7 +479,7 @@ fn atom_width(atom: &Atom, text: &[u8]) -> Option<usize> {
         return None;
     }
     match atom {
-        Atom::Literal(c) => (text[0] == *c).then_some(1),
+        Atom::Literal(c) => text.starts_with(c).then_some(c.len()),
         Atom::Dot => Some(utf8_len(text[0]).min(text.len())),
         Atom::Class { negated, members } => {
             let matched = members
@@ -618,6 +617,16 @@ mod tests {
     #[test]
     fn dot_requires_a_character() {
         assert!(!has_match(b"a.c", b"ac"));
+    }
+
+    #[test]
+    fn star_repeats_a_whole_multi_byte_character() {
+        let m = Regex::compile("é*".as_bytes()).find("ééa".as_bytes());
+        assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 4)));
+        // è shares its first byte with é.
+        let m = Regex::compile("é*".as_bytes()).find("è".as_bytes());
+        assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 0)));
+        assert!(has_match("^xé*y$".as_bytes(), b"xy"));
     }
 
     // Dot over multi-byte UTF-8 characters (issue #13)
