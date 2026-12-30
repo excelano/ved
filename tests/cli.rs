@@ -334,3 +334,18 @@ fn r_reads_above_the_first_line_at_address_0() {
     let r = run(&["-s"], "a\nb\n", "0r !echo x\n.=\n,p\nQ\n");
     assert_eq!(r.stdout.replace('\r', ""), "1\nx\na\nb\n");
 }
+
+#[test]
+fn a_range_with_no_command_prints_its_last_line() {
+    for (range, line) in [
+        ("1,2", "b"),
+        (",", "c"),
+        ("2,", "b"),
+        ("1", "a"),
+        ("1,2p", "a\nb"),
+    ] {
+        let r = run(&["-s"], "a\nb\nc\n", &format!("{range}\n.p\nQ\n"));
+        let last = line.lines().last().unwrap();
+        assert_eq!(r.stdout, format!("{line}\n{last}\n"), "{range}");
+    }
+}

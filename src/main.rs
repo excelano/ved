@@ -388,11 +388,16 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
         Err(e) => return Action::Error(e),
     };
 
-    // No command letter, just an address. ed treats this as
-    // "go to that line and print it" — so `5<Enter>` jumps to
-    // line 5 and prints it.
+    // An address alone goes to that line and prints it. For a range, that
+    // is its last line.
     if rest.is_empty() {
-        return run_print(&spec, buf, PrintMode::Plain);
+        return match spec.resolve(buf) {
+            Ok(range) => {
+                buf.set_current(range.end);
+                Action::Print(buf.line(range.end).unwrap_or_default().to_string())
+            }
+            Err(e) => Action::Error(e),
+        };
     }
 
     // Stage one: commands that take no arguments after the letter.
