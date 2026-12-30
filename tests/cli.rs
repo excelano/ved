@@ -637,3 +637,67 @@ fn a_shell_command_stopped_by_a_signal_is_reported() {
     assert_eq!(r.stdout, "2\nstopped by a signal\n!\n");
     assert_eq!(r.status, 0);
 }
+
+#[test]
+fn a_failing_shell_command_is_reported_under_s_too() {
+    // On stderr, so that the output is still only what the script asks for.
+    for command in ["!exit 3", "r !exit 3", "w !exit 3", "e !exit 3"] {
+        let dir = temp_dir();
+        let out = ved_in(&dir, &["-s"], &format!("{command}\nq\n"));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "", "{command}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr, "exit status 3\n", "{command}");
+        assert_eq!(out.status.code(), Some(0), "{command}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_global_prints_as_it_goes() {
+    let r = run(&["-s"], "a\nb\nc\n", "g/[ab]/p\\\nw !echo x\nq\n");
+    let stdout = r.stdout.replace('\r', "");
+    assert_eq!(stdout, "a\nx\nb\nx\n");
+}
+
+#[test]
+fn a_print_suffix_with_no_line_to_print_ends_the_global() {
+    let r = run(&["-s"], "a\n", "g/a/dp\\\n0a\\\nx\n,p\nQ\n");
+    assert_eq!(r.stdout, "? invalid address\n? invalid address\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_output_does_not_stop_a_script() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("f.txt"), "a\nb\n").unwrap();
+    let script = "printf '1d\\n!echo %%\\nw\\nq\\n' | (sleep 0.2; \"$VED\" -s f.txt) | true";
+    let status = Command::new("sh")
+        .args(["-c", script])
+        .env("VED", env!("CARGO_BIN_EXE_ved"))
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let file = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+    assert_eq!(file, "b\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_backreference_works_on_a_long_line() {
+    let line = format!("{}xyz{}xyz.\n", "abc ".repeat(500), "d e f ".repeat(400));
+    let r = run(
+        &["-s"],
+        &line,
+        "s/\\(xyz*\\).*\\1/X/\ns/\\(....*\\).*\\1/Y/\nw\nq\n",
+    );
+    assert_eq!((r.stdout.as_str(), r.status), ("", 0));
+}
+
+#[test]
+fn a_shell_command_can_quote_its_program_and_its_arguments() {
+    let program = if cfg!(windows) { "findstr" } else { "grep" };
+    let script = format!("!\"{program}\" \"b\" \"f.txt\"\nq\n");
+    let r = run(&["-s"], "a\nb\n", &script);
+    assert_eq!(r.stdout.replace('\r', ""), "b\n");
+}

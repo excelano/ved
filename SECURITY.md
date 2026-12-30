@@ -14,7 +14,7 @@ The latest release receives security fixes. Older versions are not supported. A 
 
 ved is a CLI line editor that runs locally on your machine. It reads the file you point it at, holds it in memory for the duration of the session, and writes the buffer back to disk only when you issue a write command. The `edit` and `read` commands open additional files at your request. ved itself makes no network calls, has no auth layer, and does not implement administrative operations. It can only read and write files your operating-system user already has access to.
 
-The `!` command runs a shell command as you, and so do `e`, `r` and `w` with a `!command` in place of a file. ved runs one only when a command it is given says so, never because of what is in the file being edited. A ved script can therefore do anything you can do in a shell, so read a script from someone else before you run it. There is no restricted mode.
+The `!` command runs a shell command as you, and so do `e`, `r` and `w` with a `!command` in place of a file. ved runs one only when a command it is given says so, never because of what is in the file being edited. A ved script can therefore do anything you can do in a shell, so read a script from someone else before you run it. In a shell command, `%` puts in the current filename as it is, without quoting, so a filename with shell characters in it can run commands too. There is no restricted mode.
 
 ## What ved stores
 

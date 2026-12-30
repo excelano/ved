@@ -215,7 +215,9 @@ fn run_repl(options: &Options) -> ExitCode {
             continue;
         }
 
-        let action = match dispatch(&command, &mut buffer) {
+        let action = match dispatch(&command, &mut buffer, &mut |action| {
+            messages.emit(&mut out, action);
+        }) {
             Action::EditModified(args) if modified_warned => run_edit(&mut buffer, &args),
             other => other,
         };
@@ -265,7 +267,7 @@ enum Action {
     Quit,
     ForceQuit,
     ConfirmAndQuit(String),
-    /// The results of the commands `g` ran, in order.
+    /// The results of one command, in order.
     Batch(Vec<Action>),
     /// `e` on a modified buffer, carrying its argument. The loop
     /// warns the first time and runs the edit the second.
@@ -277,6 +279,9 @@ enum Action {
     /// What ved says about a command it carried out, such as a byte
     /// count. `-s` suppresses these.
     Confirm(String),
+    /// How a shell command failed. This is not an error, but `-s` does not
+    /// hide it: it goes to stderr then.
+    ShellFailure(String),
     Error(String),
     /// `s` matched none of its lines: an error, except inside `g` and
     /// `v`, which go on to the next marked line.
@@ -312,6 +317,13 @@ impl Messages {
                 if !self.silent {
                     let _ = writeln!(out, "{msg}");
                 }
+            }
+            Action::ShellFailure(msg) => {
+                let _ = if self.silent {
+                    writeln!(io::stderr(), "{msg}")
+                } else {
+                    writeln!(out, "{msg}")
+                };
             }
             Action::Error(msg) => {
                 let _ = if self.explain_errors {
@@ -352,21 +364,32 @@ impl Messages {
     }
 }
 
-/// Dispatch a single command line.
+impl Action {
+    fn failed(&self) -> bool {
+        match self {
+            Action::Error(_) => true,
+            Action::Batch(actions) => actions.iter().any(Action::failed),
+            _ => false,
+        }
+    }
+}
+
+/// Dispatch a single command line. `g` and `v` hand the output of each
+/// step to `emit`; anything else is returned.
 ///
 /// Two-stage parse: first peel any address spec off the front of
 /// `cmd`, then decide what to do based on the command letter that
 /// follows. Each command knows its own default for an empty spec
 /// (most default to the current line).
-fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
+fn dispatch(cmd: &str, buf: &mut Buffer, emit: &mut dyn FnMut(Action)) -> Action {
     buf.begin_command();
-    match run_command(cmd, buf) {
+    match run_command(cmd, buf, emit) {
         Action::NothingSubstituted => Action::Error("no match".to_string()),
         action => action,
     }
 }
 
-fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
+fn run_command(cmd: &str, buf: &mut Buffer, emit: &mut dyn FnMut(Action)) -> Action {
     let cmd = cmd.trim_start();
 
     // Bare Enter is shorthand for `+1p` — advance to the next line
@@ -405,12 +428,17 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
     }
 
     let (command, suffix) = split_print_suffix(rest);
-    let action = run_addressed(&spec, command, buf);
+    let action = run_addressed(&spec, command, buf, emit);
     print_after(action, suffix, buf)
 }
 
 /// Run a command whose addresses and print suffix have been split off.
-fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
+fn run_addressed(
+    spec: &Spec,
+    rest: &str,
+    buf: &mut Buffer,
+    emit: &mut dyn FnMut(Action),
+) -> Action {
     if !spec.is_empty()
         && let Some(name) = without_addresses(rest)
     {
@@ -504,8 +532,8 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
         'e' if buf.is_modified() => Action::EditModified(args.to_string()),
         'e' | 'E' => run_edit(buf, args),
         'r' => run_read(spec, buf, args),
-        'g' => run_global(spec, buf, args, false),
-        'v' => run_global(spec, buf, args, true),
+        'g' => run_global(spec, buf, args, false, emit),
+        'v' => run_global(spec, buf, args, true, emit),
         's' => run_substitute(spec, buf, args),
         '!' => run_shell(buf, args),
         'w' => match args.strip_prefix('q') {
@@ -609,7 +637,13 @@ fn split_command(rest: &str) -> Option<(char, &str)> {
 ///
 /// Delete is special-cased (reverse iteration to keep line numbers
 /// stable). All other commands dispatch through the normal path.
-fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action {
+fn run_global(
+    spec: &Spec,
+    buf: &mut Buffer,
+    args: &str,
+    invert: bool,
+    emit: &mut dyn FnMut(Action),
+) -> Action {
     let args_bytes = args.as_bytes();
     if args_bytes.is_empty() {
         return Action::Error("no delimiter".to_string());
@@ -680,37 +714,26 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     // Anything else runs once per marked line, with that line current.
     // The first error stops the loop, as in ed. A substitute that
     // matches nothing is not an error here.
-    let mut results = Vec::new();
-    'lines: while let Some(n) = buf.take_mark() {
+    while let Some(n) = buf.take_mark() {
         buf.set_current(n);
         for step in &steps {
-            match run_command(step.command, buf) {
-                Action::Error(msg) => {
-                    buf.clear_marks();
-                    results.push(Action::Error(msg));
-                    break 'lines;
-                }
+            let action = match run_command(step.command, buf, emit) {
                 Action::EnterInputMode(mut input) => {
                     for line in &step.text {
                         input.enter(line, buf);
                     }
-                    results.push(input.finish(buf));
+                    input.finish(buf)
                 }
-                result @ (Action::Print(_)
-                | Action::Confirm(_)
-                | Action::Batch(_)
-                | Action::ExplainLastError
-                | Action::ToggleErrorExplanations) => results.push(result),
-                _ => {}
+                action => action,
+            };
+            if action.failed() {
+                buf.clear_marks();
+                return action;
             }
+            emit(action);
         }
     }
-
-    match results.len() {
-        0 => Action::Done,
-        1 => results.pop().unwrap(),
-        _ => Action::Batch(results),
-    }
+    Action::Done
 }
 
 /// The text that `a`, `i` or `c` reads. Each line goes after the current one.
@@ -1167,7 +1190,7 @@ fn run_shell(buf: &mut Buffer, args: &str) -> Action {
         Ok(status) => {
             let done = Action::Confirm("!".to_string());
             match shell::failure(status) {
-                Some(failure) => Action::Batch(vec![Action::Confirm(failure), done]),
+                Some(failure) => Action::Batch(vec![Action::ShellFailure(failure), done]),
                 None => done,
             }
         }
@@ -1180,7 +1203,8 @@ fn run_shell(buf: &mut Buffer, args: &str) -> Action {
 fn expand_shell_command(buf: &mut Buffer, input: &str) -> Result<String, String> {
     let (command, replaced) = shell::expand(input, buf.filename(), buf.last_shell_command())?;
     if replaced {
-        println!("{command}");
+        // The output may be closed, which must not stop a script.
+        let _ = writeln!(io::stdout(), "{command}");
     }
     buf.set_last_shell_command(command.clone());
     Ok(command)
@@ -1191,7 +1215,7 @@ fn expand_shell_command(buf: &mut Buffer, input: &str) -> Result<String, String>
 fn confirm_shell(message: String, status: std::process::ExitStatus) -> Action {
     let message = Action::Confirm(message);
     match shell::failure(status) {
-        Some(failure) => Action::Batch(vec![message, Action::Confirm(failure)]),
+        Some(failure) => Action::Batch(vec![message, Action::ShellFailure(failure)]),
         None => message,
     }
 }
@@ -1599,6 +1623,19 @@ fn run_write(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run a command and return everything it reports.
+    fn dispatch(cmd: &str, buf: &mut Buffer) -> Action {
+        let mut actions = Vec::new();
+        let last = super::dispatch(cmd, buf, &mut |action| actions.push(action));
+        actions.push(last);
+        actions.retain(|a| !matches!(a, Action::Done | Action::NothingSubstituted));
+        match actions.len() {
+            0 => Action::Done,
+            1 => actions.remove(0),
+            _ => Action::Batch(actions),
+        }
+    }
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
