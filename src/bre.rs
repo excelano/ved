@@ -1667,11 +1667,11 @@ mod tests {
     }
 
     #[test]
-    fn replace_backref_uncaptured_vanishes() {
+    fn a_replacement_group_that_captured_nothing_vanishes() {
         let text = b"abc";
-        let m = compile(b"^\\(abc\\)$").find(text).unwrap().unwrap();
-        // \2 was never captured, so it expands to nothing
-        assert_eq!(expand_replacement(b"\\1-\\2", &m, text), b"abc-");
+        let m = compile(b"^\\(abc\\)\\(d\\)*$").find(text).unwrap().unwrap();
+        // The pattern has no third group, so \3 is a 3, as in ed.
+        assert_eq!(expand_replacement(b"\\1-\\2\\3", &m, text), b"abc-3");
     }
 
     #[test]
