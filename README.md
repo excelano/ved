@@ -137,6 +137,8 @@ A backslash at the end of a line also puts a newline in the replacement of `s`, 
 
 `e`, `r` and `w` take a `!command` in place of a file: `r !date` reads what the command prints, and `w !sort` sends it the lines, which does not count as saving them. In a shell command `%` stands for the current filename and `\%` for a percent sign. Commands run with `sh`, or with `cmd` on Windows, and ved says so when one fails.
 
+Any command except `e`, `E`, `q`, `Q`, `r`, `w` and `!` can end in `p`, `n` or `l`, which prints the current line afterwards: `2dp` deletes line 2 and prints the line that took its place. The long names take no suffix.
+
 ## Addresses
 
 Addresses specify which lines a command operates on. Most commands default to the current line (`.`).
@@ -152,10 +154,12 @@ Addresses specify which lines a command operates on. Most commands default to th
 | `;` | Current line to end (shorthand for `.,$`) |
 | `2,7` | Lines 2 through 7 |
 | `2,` / `,7` / `;7` | Short for `2,2`, `1,7` and `.,7` |
+| `/re/;+3` | Like a comma, but line `/re/` becomes the current line first, so `+3` counts from it |
+| `1,2,3` | Only the last two addresses count: `2,3` |
 | `/re/` | Next line matching `re`, searching forward (wraps at the end) |
 | `?re?` | Next line matching `re`, searching backward (wraps at the start) |
 
-A search address's closing delimiter can be omitted if the pattern runs to the end of the line, matching ed: `/re` alone (no command letter after it) searches and prints, the same as `5` alone jumps to line 5 and prints it.
+The closing delimiter of a search address, or of `g` and `v`, can be omitted if the pattern runs to the end of the line: `/re` alone (no command letter after it) searches and prints, the same as `5` alone jumps to line 5 and prints it.
 
 ## Regular expressions
 

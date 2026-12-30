@@ -54,6 +54,12 @@ An offset can also follow any other address, as in
 or
 .BR /pattern/+1 ,
 and several offsets add up.
+A
+.B ;
+between two addresses works like a comma, but makes the first address the
+current line before the second is worked out, as in
+.BR /pattern/;+3 .
+If there are more than two addresses, only the last two count.
 .B ,
 selects the whole buffer and
 .B ;
@@ -86,6 +92,14 @@ or with non-printing characters escaped
 .TP
 .BR d ", " j ", " m ", " t
 Delete or join lines, or move or copy lines after a destination address.
+.TP
+.BR p ", " n " or " l " after a command"
+Print the current line once the command is done, as in
+.BR 2dp .
+Any command except
+.BR e ", " E ", " q ", " Q ", " r ", " w " and " !
+can take one or more of these letters.
+The long names cannot.
 .TP
 .B s/pattern/replacement/
 Replace the first match on each selected line.
@@ -210,9 +224,7 @@ and interactive global editing
 .RB ( G " and " V )
 are not implemented.
 .IP \(bu 2
-Mark addresses are not supported, and neither is
-.B ;
-as the separator between two addresses.
+Mark addresses are not supported.
 Basic regular expressions are supported in full, but a pattern with
 backreferences that would take too long to match is an error.
 The GNU extensions

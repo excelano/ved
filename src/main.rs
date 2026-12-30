@@ -394,10 +394,11 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
     // An address alone goes to that line and prints it. For a range, that
     // is its last line.
     if rest.is_empty() {
-        return match spec.resolve(buf) {
-            Ok(range) => {
-                buf.set_current(range.end);
-                Action::Print(buf.line(range.end).unwrap_or_default().to_string())
+        return match spec.resolve_target(buf) {
+            Ok(0) => Action::Error("invalid address".to_string()),
+            Ok(n) => {
+                buf.set_current(n);
+                Action::Print(buf.line(n).unwrap_or_default().to_string())
             }
             Err(e) => Action::Error(e),
         };
@@ -453,27 +454,6 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
             return Action::EnterInputMode(TextInput::new(no_text));
         }
         "d" | "delete" => return run_delete(spec, buf),
-        "print" => return run_print(spec, buf, PrintMode::default()),
-        "number" => {
-            return run_print(
-                spec,
-                buf,
-                PrintMode {
-                    numbered: true,
-                    ..PrintMode::default()
-                },
-            );
-        }
-        "list" => {
-            return run_print(
-                spec,
-                buf,
-                PrintMode {
-                    escaped: true,
-                    ..PrintMode::default()
-                },
-            );
-        }
         "j" | "join" => return run_join(spec, buf),
         "=" => {
             return match spec.resolve_target_or_last(buf) {
@@ -498,7 +478,13 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
     }
 
     // `p`, `n` and `l` combine, as in `pn`.
-    if let Some(mode) = PrintMode::parse_command(rest) {
+    let print = match rest {
+        "print" => "p",
+        "number" => "n",
+        "list" => "l",
+        letters => letters,
+    };
+    if let Some(mode) = PrintMode::parse_command(print) {
         return run_print(spec, buf, mode);
     }
 
@@ -881,11 +867,13 @@ ved commands (addresses shown in brackets are optional):
   !command              Run a shell command; !! repeats the last one.
                         e, r and w take !command in place of a file.
                         % in a command is the current filename.
+  p, n or l after a command prints the current line when it is done, as in 2dp
   h                     Explain the last error
   H                     Turn error explanations off or on
   help                  Show this help
 
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),
+           2,5 (lines 2 to 5), 2;+3 (the same, but counting from line 2)
            /re/ (next matching line), ?re? (previous matching line)
            Any address can take offsets: $-5, /re/+1
 Regex: an empty one repeats the last one used, as in s//new/
@@ -1012,7 +1000,7 @@ fn run_transfer(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
 
 /// How to print lines: as they are, or with `n` numbers, `l` escapes, or
 /// both.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct PrintMode {
     numbered: bool,
     escaped: bool,

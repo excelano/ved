@@ -342,6 +342,7 @@ fn a_range_with_no_command_prints_its_last_line() {
         (",", "c"),
         ("2,", "b"),
         ("1", "a"),
+        ("3;-", "b"),
         ("1,2p", "a\nb"),
     ] {
         let r = run(&["-s"], "a\nb\nc\n", &format!("{range}\n.p\nQ\n"));
