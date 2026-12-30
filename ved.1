@@ -92,21 +92,24 @@ Replace the first match on each selected line.
 Add
 .B g
 after the final delimiter to replace all matches on those lines.
+A backslash followed by a newline in the replacement splits the line.
 .TP
-.BR g/pattern/command " and " v/pattern/command
-Run a command on lines that match or do not match the pattern, respectively.
+.BR g/pattern/commands " and " v/pattern/commands
+Run commands on each line that matches or does not match the pattern,
+respectively.
 Selecting no lines succeeds and leaves the current line unchanged.
-Use commands such as
-.B p
-or
-.BR s .
-The text input commands
+End every line of the list but the last with a backslash, including the
+text that
 .BR a ", " i ", and " c
-and their long names are not supported inside
-.B g
-or
-.BR v .
-They report an error and leave the buffer unchanged.
+enter.
+The
+.B .\&
+that ends the text can be left out at the end of the list.
+A selected line that an earlier step moves or changes is not visited.
+The list cannot include
+.BR g ", " v ", " u ,
+or a command that quits or edits another file; it is checked before
+anything is changed.
 .TP
 .BR "w " \fI[file]\fP ", " "wq " \fI[file]\fP
 Write the selected lines (the whole buffer by default).

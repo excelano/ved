@@ -107,8 +107,8 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `[.,.]t DEST` | | Copy the addressed lines to after DEST (0 = top) |
 | `[.,.]s/re/new/[g]` | | Substitute: replace regex matches in addressed lines |
 | `[.,.]s` | | Repeat the last substitute (pattern, replacement, flags) |
-| `[1,$]g/re/cmd` | | Global: run a command on every line matching a regex |
-| `[1,$]v/re/cmd` | | Inverse global: run a command on lines NOT matching |
+| `[1,$]g/re/cmds` | | Global: run commands on every line matching a regex |
+| `[1,$]v/re/cmds` | | Inverse global: run commands on lines NOT matching |
 | `[1,$]w [file]` | `write` | Write the addressed lines to a file |
 | `[1,$]wq [file]` | | Write, then quit |
 | `e [file]` | `edit` | Edit: replace the buffer with a file's contents (warns on unsaved changes; repeat to force) |
@@ -122,8 +122,17 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `H` | | Turn error explanations off or on; off prints a bare `?`, as ed does |
 | | `help` | Print the command reference |
 
-The global commands `g` and `v` reject `a`, `i`, `c` and their long names
-because they cannot read text input. The buffer stays unchanged.
+`g` and `v` can run several commands on each line. End every line but the last with a backslash, including the text that `a`, `i` and `c` enter:
+
+```
+g/TODO/s//DONE/\
+a\
+checked by hand
+```
+
+The list cannot include `g`, `v`, `u` or a command that quits or edits another file. ved checks the whole list before it changes anything.
+
+A backslash at the end of a line also puts a newline in the replacement of `s`, which splits the line.
 
 ## Addresses
 

@@ -63,7 +63,10 @@ fn a_clean_script_exits_zero() {
 fn global_change_reports_an_error_and_leaves_the_file_intact() {
     let r = run(&["-s"], "a\nb\nc\n", "g/b/c\n,p\nw\nq\n");
     assert_eq!(r.status, 1);
-    assert_eq!(r.stdout, "? cannot use a, i, or c inside g or v\na\nb\nc\n");
+    assert_eq!(
+        r.stdout,
+        "? a, i and c inside g or v need text: end every line but the last with \\\na\nb\nc\n"
+    );
     assert_eq!(r.file, "a\nb\nc\n");
 }
 
@@ -180,6 +183,22 @@ fn a_global_that_selects_nothing_is_silent_and_succeeds() {
     let r = run(&["-s"], "a\nb\nc\n", "2p\ng/zz/p\nv/./d\n.=\nq\n");
     assert_eq!(r.stdout, "b\n2\n");
     assert_eq!(r.status, 0);
+}
+
+#[test]
+fn a_backslash_continues_g_and_s_on_the_next_line() {
+    let script = "g/a/s/a/Q/\\\na\\\nnew\n$s/b/x\\\ny/\n,n\nw\nq\n";
+    let r = run(&["-s"], "a\nb\n", script);
+    assert_eq!(r.stdout, "1\tQ\n2\tnew\n3\tx\n4\ty\n");
+    assert_eq!(r.status, 0);
+    assert_eq!(r.file, "Q\nnew\nx\ny\n");
+}
+
+#[test]
+fn a_command_cut_off_by_the_end_of_input_does_not_run() {
+    let r = run(&["-s"], "a\nb\n", "g/a/s/a/Q/\\\n");
+    assert_eq!(r.stdout, "? unexpected end of input\n");
+    assert_eq!(r.status, 1);
 }
 
 #[test]

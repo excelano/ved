@@ -186,7 +186,32 @@ fn run_repl(options: &Options) -> ExitCode {
             continue;
         }
 
-        let action = match dispatch(trimmed, &mut buffer) {
+        let mut command = trimmed.to_string();
+        let mut cut_off = false;
+        while is_continued(&command) && !cut_off {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => cut_off = true,
+                Ok(_) => {
+                    command.push('\n');
+                    command.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
+                }
+                Err(e) => {
+                    eprintln!("ved: read error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if cut_off {
+            messages.emit(
+                &mut out,
+                Action::Error("unexpected end of input".to_string()),
+            );
+            had_error = true;
+            continue;
+        }
+
+        let action = match dispatch(&command, &mut buffer) {
             Action::EditModified(args) if modified_warned => run_edit(&mut buffer, &args),
             other => other,
         };
@@ -518,23 +543,13 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
         None => return Action::Error("unterminated pattern".to_string()),
     };
 
-    // The rest is the command. Empty defaults to "p".
-    let cmd = std::str::from_utf8(rest).unwrap_or("p");
-    let cmd = cmd.trim_start();
-    let cmd = if cmd.is_empty() { "p" } else { cmd };
+    let list = std::str::from_utf8(rest).unwrap_or_default();
+    // Refuse a list that cannot run before moving dot or changing a line.
+    let steps = match parse_command_list(list) {
+        Ok(steps) => steps,
+        Err(e) => return Action::Error(e),
+    };
 
-    // A global command has no input loop. Reject it before moving dot
-    // or letting change delete the addressed lines.
-    match Spec::parse(cmd) {
-        Ok((_, "a" | "append" | "i" | "insert" | "c" | "change")) => {
-            return Action::Error("cannot use a, i, or c inside g or v".to_string());
-        }
-        Ok((_, "u" | "undo")) => return Action::Error("cannot use u inside g or v".to_string()),
-        _ => {}
-    }
-
-    // Resolve the address range (default: whole buffer). An address can
-    // search, so it comes before an empty pattern recalls the last one.
     let range = match spec.resolve_or_whole(buf) {
         Ok(r) => r,
         Err(e) => return Action::Error(e),
@@ -565,7 +580,7 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
 
     // A plain `d` deletes only the marked lines, so delete them bottom
     // to top, where each removal is cheap.
-    if cmd == "d" {
+    if matches!(steps.as_slice(), [step] if step.command == "d") {
         let marked: Vec<usize> = std::iter::from_fn(|| buf.take_mark()).collect();
         for &n in marked.iter().rev() {
             buf.delete_range(n, n);
@@ -581,20 +596,27 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     // The first error stops the loop, as in ed. A substitute that
     // matches nothing is not an error here.
     let mut results = Vec::new();
-    while let Some(n) = buf.take_mark() {
+    'lines: while let Some(n) = buf.take_mark() {
         buf.set_current(n);
-        match run_command(cmd, buf) {
-            Action::Error(msg) => {
-                buf.clear_marks();
-                results.push(Action::Error(msg));
-                break;
+        for step in &steps {
+            match run_command(step.command, buf) {
+                Action::Error(msg) => {
+                    buf.clear_marks();
+                    results.push(Action::Error(msg));
+                    break 'lines;
+                }
+                Action::EnterInputMode => {
+                    for line in &step.text {
+                        buf.append_after(buf.current(), line.to_string());
+                    }
+                }
+                result @ (Action::Print(_)
+                | Action::Confirm(_)
+                | Action::Batch(_)
+                | Action::ExplainLastError
+                | Action::ToggleErrorExplanations) => results.push(result),
+                _ => {}
             }
-            result @ (Action::Print(_)
-            | Action::Confirm(_)
-            | Action::Batch(_)
-            | Action::ExplainLastError
-            | Action::ToggleErrorExplanations) => results.push(result),
-            _ => {}
         }
     }
 
@@ -603,6 +625,114 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
         1 => results.pop().unwrap(),
         _ => Action::Batch(results),
     }
+}
+
+/// One command of the list `g` and `v` run, with the text it enters if it
+/// is `a`, `i` or `c`.
+struct Step<'a> {
+    command: &'a str,
+    text: Vec<&'a str>,
+}
+
+/// Split what follows the pattern of `g` or `v` into commands. Every line
+/// but the last ends with a backslash. An empty list means `p`.
+fn parse_command_list(list: &str) -> Result<Vec<Step<'_>>, String> {
+    if list.trim_start().is_empty() {
+        return Ok(vec![Step {
+            command: "p",
+            text: Vec::new(),
+        }]);
+    }
+    let mut steps = Vec::new();
+    let mut rest = Some(list);
+    while let Some(input) = rest {
+        let input = input.trim_start();
+        let (_, parsed) = Spec::parse(input)?;
+        let start = input.len() - parsed.len();
+        let fields = start + substitute_fields(parsed);
+        let (tail, mut after) = split_continued(&input[fields..]);
+        let line = &input[..fields + tail.len()];
+        let command = &line[start..];
+        if let Some(name) = refused_in_global(command) {
+            return Err(format!("cannot use {name} inside g or v"));
+        }
+        let mut text = Vec::new();
+        if matches!(command, "a" | "append" | "i" | "insert" | "c" | "change") {
+            if after.is_none() {
+                return Err(
+                    "a, i and c inside g or v need text: end every line but the last with \\"
+                        .to_string(),
+                );
+            }
+            while let Some(input) = after {
+                let (entered, next) = split_continued(input);
+                after = next;
+                if entered == "." {
+                    break;
+                }
+                text.push(entered);
+            }
+        }
+        steps.push(Step {
+            command: line,
+            text,
+        });
+        rest = after;
+    }
+    Ok(steps)
+}
+
+/// Split `input` at its first line that ends with a backslash, dropping
+/// the backslash and the newline.
+fn split_continued(input: &str) -> (&str, Option<&str>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'\\', b'\n') => return (&input[..i], Some(&input[i + 2..])),
+            (b'\\', _) => i += 2,
+            _ => i += 1,
+        }
+    }
+    (input, None)
+}
+
+/// The length of the `s/re/new/` at the front of `command`, whose
+/// replacement can have newlines of its own, or 0 for any other command.
+fn substitute_fields(command: &str) -> usize {
+    let Some((&delim, fields)) = command
+        .strip_prefix('s')
+        .and_then(|args| args.as_bytes().split_first())
+        .filter(|(delim, _)| valid_delimiter(**delim) && **delim != b'\\')
+    else {
+        return 0;
+    };
+    let rest = bre::scan_pattern(fields, delim)
+        .and_then(|(_, replacement)| scan_delimited(replacement, delim))
+        .map_or(0, |(_, rest)| rest.len());
+    command.len() - rest
+}
+
+/// The name of a command that makes no sense for each line of a `g`:
+/// one that replaces the buffer, ends the session, or is itself global.
+fn refused_in_global(command: &str) -> Option<&str> {
+    match command {
+        "u" | "undo" | "q" | "quit" | "Q" => return Some(command),
+        _ => {}
+    }
+    match split_command(command)? {
+        ('g' | 'v' | 'e' | 'E', _) => Some(&command[..1]),
+        ('w', args) if args.starts_with('q') => Some("wq"),
+        _ => None,
+    }
+}
+
+/// True if `line` goes on to the next one: it is a `g`, `v` or `s` that
+/// ends with a backslash that is not itself escaped.
+fn is_continued(line: &str) -> bool {
+    let backslashes = line.bytes().rev().take_while(|&b| b == b'\\').count();
+    backslashes % 2 == 1
+        && matches!(Spec::parse(line.trim_start()), Ok((_, rest)) if rest.starts_with(['g', 'v', 's']))
 }
 
 /// Print a command reference.
@@ -623,9 +753,9 @@ ved commands (addresses shown in brackets are optional):
   [.,.]t DEST           Copy the addressed lines to after DEST (0 = top)
   [.,.]s/re/new/[g]     Substitute: replace regex match in addressed lines
   [.,.]s                Repeat the last substitute (pattern, replacement, flags)
-  [1,$]g/re/cmd         Global: run cmd on lines matching regex
-  [1,$]v/re/cmd         Inverse global: run cmd on lines NOT matching regex
-                        Neither accepts a, i, or c (text input).
+  [1,$]g/re/cmds        Global: run commands on lines matching regex
+  [1,$]v/re/cmds        Inverse global: run commands on lines NOT matching regex
+                        End every line of cmds but the last with \\.
   [1,$]w, write [file]  Write the addressed lines to file
   [1,$]wq [file]        Write, then quit
   [$]r, read [file]     Read file in after the addressed line
@@ -993,8 +1123,11 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
     };
 
     let mut last_modified_line = None;
+    // A newline in the replacement splits a line, which moves the rest.
+    let mut added = 0;
 
     for n in range.start..=range.end {
+        let n = n + added;
         let line = match buf.line(n) {
             Some(l) => l.to_string(),
             None => continue,
@@ -1020,8 +1153,17 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             // characters, and every match/group/octal-escape byte
             // range therefore lands on a character boundary.
             let new_str = String::from_utf8(new_bytes).expect("substitution result is valid UTF-8");
-            buf.replace_line(n, new_str);
-            last_modified_line = Some(n);
+            let mut last = n;
+            for (i, piece) in new_str.split('\n').enumerate() {
+                if i == 0 {
+                    buf.replace_line(n, piece.to_string());
+                } else {
+                    buf.append_after(last, piece.to_string());
+                    last += 1;
+                }
+            }
+            added += last - n;
+            last_modified_line = Some(last);
         }
     }
 
@@ -2277,6 +2419,63 @@ mod tests {
         assert_eq!(lines_of(&buf), ["<>2"]);
     }
 
+    // ── command lists ────────────────────────────────────────
+
+    #[test]
+    fn global_runs_every_command_in_its_list_on_each_line() {
+        // Expected values are Seventh Edition ed's.
+        for (cmd, expected) in [
+            ("g/a/s/a/Q/\\\ns/$/!/", vec!["Q!", "b", "Q!"]),
+            (
+                "g/a/s/a/Q/\\\na\\\nN1\\\nN2\\\n.\\\ns/N/M/",
+                vec!["Q", "N1", "M2", "b", "Q", "N1", "M2"],
+            ),
+            ("g/b/a\\\nN1", vec!["a", "b", "N1", "a"]),
+            ("g/b/i\\\nN1\\\nN2", vec!["a", "N1", "N2", "b", "a"]),
+            ("g/a/c\\\nN1", vec!["N1", "b", "N1"]),
+            ("g/a/c\\\n.", vec!["b"]),
+            ("g/b/s/b/x\\\ny/\\\ns/$/z/", vec!["a", "x", "yz", "a"]),
+            ("g/./s/zip//\\\ns/^/-/", vec!["-a", "-b", "-a"]),
+            ("v/a/-d\\\nd", vec!["a"]),
+        ] {
+            let mut buf = buf_with(&["a", "b", "a"]);
+            let act = dispatch(cmd, &mut buf);
+            assert!(!matches!(act, Action::Error(_)), "{cmd}");
+            assert_eq!(lines_of(&buf), expected, "{cmd}");
+            dispatch("u", &mut buf);
+            assert_eq!(lines_of(&buf), ["a", "b", "a"], "undo {cmd}");
+        }
+    }
+
+    #[test]
+    fn global_refuses_a_list_it_cannot_run_before_changing_anything() {
+        for step in [
+            "a", "2c", "insert", "g/a/p", "v/a/p", "u", "q", "Q", "wq", "E x", "e",
+        ] {
+            let cmd = format!("g/a/s/a/X/\\\n{step}");
+            let mut buf = buf_with(&["a", "b", "a"]);
+            buf.set_current(2);
+            let act = dispatch(&cmd, &mut buf);
+            assert!(
+                matches!(act, Action::Error(msg) if msg.contains("g or v")),
+                "{cmd}"
+            );
+            assert_eq!(lines_of(&buf), ["a", "b", "a"], "{cmd}");
+            assert_eq!(buf.current(), 2, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_newline_in_a_replacement_splits_the_line() {
+        let mut buf = buf_with(&["a,b,c", "d,e", "f"]);
+        dispatch("1,2s/,/\\\n/g", &mut buf);
+        assert_eq!(lines_of(&buf), ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(buf.current(), 5);
+        let mut buf = buf_with(&["a,b,c", "d,e", "f"]);
+        dispatch("g/,/s//\\\n/", &mut buf);
+        assert_eq!(lines_of(&buf), ["a", "b,c", "d", "e", "f"]);
+    }
+
     // ── u (undo) command ─────────────────────────────────────
 
     #[test]
@@ -2315,7 +2514,7 @@ mod tests {
     fn undo_skips_commands_that_changed_nothing() {
         let mut buf = buf_with(&["a", "b", "c"]);
         dispatch("1d", &mut buf);
-        for cmd in ["p", "s/zip/X/", "9d", "=", "a"] {
+        for cmd in ["p", "s/zip/X/", "9d", "=", "a", "1m0", "2m1"] {
             dispatch(cmd, &mut buf);
         }
         dispatch("u", &mut buf);

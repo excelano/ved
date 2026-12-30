@@ -280,6 +280,12 @@ impl Buffer {
             line.marked = false;
         }
         let count = block.len();
+        if after == start - 1 {
+            // The lines are there already, which leaves nothing to undo.
+            self.lines[start - 1..end].clone_from_slice(&block);
+            self.modified = true;
+            return start;
+        }
         self.splice(start - 1, count, Vec::new());
         let at = if after > end { after - count } else { after };
         if after > end {
