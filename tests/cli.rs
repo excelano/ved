@@ -424,3 +424,50 @@ fn a_semicolon_moves_the_current_line() {
     let r = run(&["-s"], "1\n2\n3\n", "1;+1d\n,p\nu\n,p\nQ\n");
     assert_eq!(r.stdout, "3\n1\n2\n3\n");
 }
+
+#[test]
+fn a_print_suffix_prints_the_current_line_after_the_command() {
+    for (command, printed) in [
+        ("2dp", "c\n"),
+        ("1,3jn", "1\tabc\n"),
+        ("2m0p", "b\n"),
+        ("2t0n", "1\tb\n"),
+        ("2ap\nx\n.", "x\n"),
+        ("2ip\n.", "b\n"),
+        ("2cn\nx\ny\n.", "3\ty\n"),
+        ("2=p", "2\nd\n"),
+        ("1d\nup", "d\n"),
+        ("1s/a/\\\\/l", "\\\\$\n"),
+        ("1s/a/x/pn", "1\tx\n"),
+        ("1s/a/x/pgn", "1\tx\n"),
+        ("2pp", "b\n"),
+        ("2nn", "2\tb\n"),
+        ("2pn", "2\tb\n"),
+        ("2nl", "2\tb$\n"),
+        ("g/[ab]/dp", "b\nc\n"),
+        ("g/a/ap\\\nx", "x\n"),
+        ("g/[ab]/m0n", "1\ta\n1\tb\n"),
+    ] {
+        let r = run(&["-s"], "a\nb\nc\nd\n", &format!("{command}\nQ\n"));
+        assert_eq!((r.stdout.as_str(), r.status), (printed, 0), "{command}");
+    }
+}
+
+#[test]
+fn a_suffix_that_cannot_be_used_is_an_error() {
+    for (command, error, file) in [
+        ("2m0x", "unknown suffix: x", "a\nb\n"),
+        ("2t0px", "unknown suffix: px", "a\nb\n"),
+        ("2dx", "unknown command: dx", "a\nb\n"),
+        ("2dpp", "unknown command: dpp", "a\nb\n"),
+        ("2t0pp", "unknown suffix: pp", "a\nb\n"),
+        ("wp", "unknown command: wp", "a\nb\n"),
+        ("g/a/up", "cannot use u inside g or v", "a\nb\n"),
+        // The lines go, and then there is no line to print.
+        ("1,2dp", "invalid address", ""),
+    ] {
+        let r = run(&["-s"], "a\nb\n", &format!("{command}\nw\nq\n"));
+        assert_eq!(r.stdout, format!("? {error}\n"), "{command}");
+        assert_eq!((r.file.as_str(), r.status), (file, 1), "{command}");
+    }
+}

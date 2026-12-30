@@ -114,9 +114,8 @@ fn run_repl(options: &Options) -> ExitCode {
     let mut reader = stdin.lock();
     let mut line = String::new();
     let mut buffer = Buffer::new();
-    let mut input_mode = false;
-    // Where `a`, `i` or `c` leaves the current line, until a line is entered.
-    let mut current_if_no_text = None;
+    // The text that `a`, `i` or `c` is reading, in input mode.
+    let mut text_input: Option<TextInput> = None;
     // ed's "unsaved changes" guard. The first `q` or `e` on a modified
     // buffer flips this on and prints a warning instead of acting. A
     // second `q` or `e` straight after it goes ahead; any other command
@@ -149,7 +148,7 @@ fn run_repl(options: &Options) -> ExitCode {
     loop {
         // ed shows the prompt only in command mode, never in input
         // mode — input mode is meant to feel like raw typing.
-        if !input_mode
+        if text_input.is_none()
             && let Some(p) = prompt
             && (write!(out, "{p}").is_err() || out.flush().is_err())
         {
@@ -159,9 +158,8 @@ fn run_repl(options: &Options) -> ExitCode {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => {
-                input_mode = false;
-                if let Some(n) = current_if_no_text.take() {
-                    buffer.set_current(n);
+                if let Some(input) = text_input.take() {
+                    had_error |= messages.emit(&mut out, input.finish(&mut buffer));
                 }
                 if buffer.is_modified() && !modified_warned {
                     messages.warn_modified(&mut out);
@@ -183,15 +181,11 @@ fn run_repl(options: &Options) -> ExitCode {
         // their trailing spaces. trim_end() would eat them.
         let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
 
-        if input_mode {
-            if trimmed == "." {
-                input_mode = false;
-                if let Some(n) = current_if_no_text.take() {
-                    buffer.set_current(n);
-                }
-            } else {
-                current_if_no_text = None;
-                buffer.append_after(buffer.current(), trimmed.to_string());
+        if let Some(input) = &mut text_input {
+            if trimmed != "." {
+                input.enter(trimmed, &mut buffer);
+            } else if let Some(input) = text_input.take() {
+                had_error |= messages.emit(&mut out, input.finish(&mut buffer));
             }
             continue;
         }
@@ -247,9 +241,8 @@ fn run_repl(options: &Options) -> ExitCode {
                 messages.emit(&mut out, Action::Confirm(msg));
                 return exit(had_error);
             }
-            Action::EnterInputMode { no_text } => {
-                input_mode = true;
-                current_if_no_text = Some(no_text);
+            Action::EnterInputMode(input) => {
+                text_input = Some(input);
                 modified_warned = false;
             }
             Action::Done => {
@@ -277,10 +270,7 @@ enum Action {
     /// `e` on a modified buffer, carrying its argument. The loop
     /// warns the first time and runs the edit the second.
     EditModified(String),
-    EnterInputMode {
-        /// The current line if no text is entered.
-        no_text: usize,
-    },
+    EnterInputMode(TextInput),
     Done,
     /// Output the user asked for, such as the lines `p` prints.
     Print(String),
@@ -413,6 +403,13 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
         };
     }
 
+    let (command, suffix) = split_print_suffix(rest);
+    let action = run_addressed(&spec, command, buf);
+    print_after(action, suffix, buf)
+}
+
+/// Run a command whose addresses and print suffix have been split off.
+fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
     // Stage one: commands that take no arguments after the letter.
     // Exact-match these so we don't have to deal with `q` matching
     // the front of `quit`.
@@ -422,7 +419,7 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
             return match spec.resolve_target(buf) {
                 Ok(n) => {
                     buf.set_current(n);
-                    Action::EnterInputMode { no_text: n }
+                    Action::EnterInputMode(TextInput::new(n))
                 }
                 Err(e) => Action::Error(e),
             };
@@ -434,7 +431,7 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
             return match spec.resolve_target(buf) {
                 Ok(n) => {
                     buf.set_current(n.saturating_sub(1));
-                    Action::EnterInputMode { no_text: n }
+                    Action::EnterInputMode(TextInput::new(n))
                 }
                 Err(e) => Action::Error(e),
             };
@@ -453,13 +450,31 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
             buf.delete_range(range.start, range.end);
             let no_text = buf.current();
             buf.set_current(start.saturating_sub(1));
-            return Action::EnterInputMode { no_text };
+            return Action::EnterInputMode(TextInput::new(no_text));
         }
-        "d" | "delete" => return run_delete(&spec, buf),
-        "p" | "print" => return run_print(&spec, buf, PrintMode::Plain),
-        "n" | "number" => return run_print(&spec, buf, PrintMode::Numbered),
-        "l" | "list" => return run_print(&spec, buf, PrintMode::List),
-        "j" | "join" => return run_join(&spec, buf),
+        "d" | "delete" => return run_delete(spec, buf),
+        "print" => return run_print(spec, buf, PrintMode::default()),
+        "number" => {
+            return run_print(
+                spec,
+                buf,
+                PrintMode {
+                    numbered: true,
+                    ..PrintMode::default()
+                },
+            );
+        }
+        "list" => {
+            return run_print(
+                spec,
+                buf,
+                PrintMode {
+                    escaped: true,
+                    ..PrintMode::default()
+                },
+            );
+        }
+        "j" | "join" => return run_join(spec, buf),
         "=" => {
             return match spec.resolve_target_or_last(buf) {
                 Ok(n) => Action::Print(n.to_string()),
@@ -482,6 +497,11 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
         _ => {}
     }
 
+    // `p`, `n` and `l` combine, as in `pn`.
+    if let Some(mode) = PrintMode::parse_command(rest) {
+        return run_print(spec, buf, mode);
+    }
+
     // Stage two: commands with arguments. Take the command letter as
     // a character and pass the rest as the argument string. Splitting
     // with the iterator rather than a byte offset keeps a multi-byte
@@ -493,10 +513,10 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
     match first {
         'e' if buf.is_modified() => Action::EditModified(args.to_string()),
         'e' | 'E' => run_edit(buf, args),
-        'r' => run_read(&spec, buf, args),
-        'g' => run_global(&spec, buf, args, false),
-        'v' => run_global(&spec, buf, args, true),
-        's' => run_substitute(&spec, buf, args),
+        'r' => run_read(spec, buf, args),
+        'g' => run_global(spec, buf, args, false),
+        'v' => run_global(spec, buf, args, true),
+        's' => run_substitute(spec, buf, args),
         '!' if !spec.is_empty() => Action::Error("! takes no address".to_string()),
         '!' => run_shell(buf, args),
         'w' => match args.strip_prefix('q') {
@@ -504,16 +524,48 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
                 Action::Error("wq needs a file; use w !command, then q".to_string())
             }
             Some(file) if file.is_empty() || file.starts_with(char::is_whitespace) => {
-                match run_write(&spec, buf, file) {
+                match run_write(spec, buf, file) {
                     Action::Confirm(msg) => Action::ConfirmAndQuit(msg),
                     other => other,
                 }
             }
-            _ => run_write(&spec, buf, args),
+            _ => run_write(spec, buf, args),
         },
-        'm' => run_move(&spec, buf, args),
-        't' => run_transfer(&spec, buf, args),
+        'm' => run_move(spec, buf, args),
+        't' => run_transfer(spec, buf, args),
         _ => Action::Error(format!("unknown command: {rest}")),
+    }
+}
+
+/// Split the `p`, `n` or `l` suffix off a command that takes no arguments:
+/// `dp` is `d`, then `p`.
+fn split_print_suffix(command: &str) -> (&str, Option<PrintMode>) {
+    if command.starts_with(['a', 'c', 'd', 'h', 'H', 'i', 'j', 'u', '='])
+        && let Some(mode) = PrintMode::parse(&command[1..])
+    {
+        return (&command[..1], Some(mode));
+    }
+    (command, None)
+}
+
+/// Print the current line after a command that had a print suffix, unless
+/// it failed.
+fn print_after(action: Action, suffix: Option<PrintMode>, buf: &Buffer) -> Action {
+    match (action, suffix) {
+        (action, None) => action,
+        (action @ Action::Error(_), _) => action,
+        (Action::EnterInputMode(input), print) => {
+            Action::EnterInputMode(TextInput { print, ..input })
+        }
+        (action, Some(mode)) => Action::Batch(vec![action, print_current(buf, mode)]),
+    }
+}
+
+fn print_current(buf: &Buffer, mode: PrintMode) -> Action {
+    let n = buf.current();
+    match buf.line(n) {
+        Some(line) => Action::Print(format_line(n, line, mode)),
+        None => Action::Error("invalid address".to_string()),
     }
 }
 
@@ -636,13 +688,11 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
                     results.push(Action::Error(msg));
                     break 'lines;
                 }
-                Action::EnterInputMode { no_text } => {
+                Action::EnterInputMode(mut input) => {
                     for line in &step.text {
-                        buf.append_after(buf.current(), line.to_string());
+                        input.enter(line, buf);
                     }
-                    if step.text.is_empty() {
-                        buf.set_current(no_text);
-                    }
+                    results.push(input.finish(buf));
                 }
                 result @ (Action::Print(_)
                 | Action::Confirm(_)
@@ -658,6 +708,35 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
         0 => Action::Done,
         1 => results.pop().unwrap(),
         _ => Action::Batch(results),
+    }
+}
+
+/// The text that `a`, `i` or `c` reads. Each line goes after the current one.
+struct TextInput {
+    /// The current line if no text is entered.
+    no_text: Option<usize>,
+    print: Option<PrintMode>,
+}
+
+impl TextInput {
+    fn new(no_text: usize) -> TextInput {
+        TextInput {
+            no_text: Some(no_text),
+            print: None,
+        }
+    }
+
+    fn enter(&mut self, line: &str, buf: &mut Buffer) {
+        self.no_text = None;
+        buf.append_after(buf.current(), line.to_string());
+    }
+
+    fn finish(self, buf: &mut Buffer) -> Action {
+        if let Some(n) = self.no_text {
+            buf.set_current(n);
+        }
+        self.print
+            .map_or(Action::Done, |mode| print_current(buf, mode))
     }
 }
 
@@ -686,7 +765,7 @@ fn parse_command_list(list: &str) -> Result<Vec<Step<'_>>, String> {
         let fields = start + substitute_fields(parsed);
         let (tail, mut after) = split_continued(&input[fields..]);
         let line = &input[..fields + tail.len()];
-        let command = &line[start..];
+        let (command, _) = split_print_suffix(&line[start..]);
         if let Some(name) = refused_in_global(command) {
             return Err(format!("cannot use {name} inside g or v"));
         }
@@ -866,6 +945,16 @@ fn run_join(spec: &Spec, buf: &mut Buffer) -> Action {
     ))
 }
 
+/// Parse the destination of `m` or `t` and the print suffix after it.
+fn parse_dest(arg: &str, buf: &mut Buffer) -> Result<(usize, Option<PrintMode>), String> {
+    let (dest, rest) = address::parse_dest(arg, buf)?;
+    let suffix = PrintMode::parse(rest);
+    if suffix.is_none() && !rest.is_empty() {
+        return Err(format!("unknown suffix: {rest}"));
+    }
+    Ok((dest, suffix))
+}
+
 /// Move the addressed range to after a destination address.
 /// `2,4m6` moves lines 2-4 to after line 6. The destination may be
 /// 0 ("before line 1") so a range can be moved to the top. ed
@@ -876,8 +965,8 @@ fn run_move(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
         Ok(r) => r,
         Err(e) => return Action::Error(e),
     };
-    let dest = match address::parse_dest(dest_arg, buf) {
-        Ok((d, _)) => d,
+    let (dest, suffix) = match parse_dest(dest_arg, buf) {
+        Ok(parsed) => parsed,
         Err(e) => return Action::Error(e),
     };
     if dest >= range.start && dest <= range.end {
@@ -886,10 +975,11 @@ fn run_move(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
     let count = range.end - range.start + 1;
     let first = buf.move_range(range.start, range.end, dest);
     buf.set_current(first + count - 1);
-    Action::Confirm(format!(
+    let done = Action::Confirm(format!(
         "moved {count} lines ({}-{}) to after {dest}",
         range.start, range.end
-    ))
+    ));
+    print_after(done, suffix, buf)
 }
 
 /// Copy the addressed range to after a destination address. Like
@@ -901,8 +991,8 @@ fn run_transfer(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
         Ok(r) => r,
         Err(e) => return Action::Error(e),
     };
-    let dest = match address::parse_dest(dest_arg, buf) {
-        Ok((d, _)) => d,
+    let (dest, suffix) = match parse_dest(dest_arg, buf) {
+        Ok(parsed) => parsed,
         Err(e) => return Action::Error(e),
     };
     let lines: Vec<String> = (range.start..=range.end)
@@ -913,16 +1003,46 @@ fn run_transfer(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
         buf.append_after(at, line);
     }
     buf.set_current(dest + count);
-    Action::Confirm(format!(
+    let done = Action::Confirm(format!(
         "copied {count} lines ({}-{}) to after {dest}",
         range.start, range.end
-    ))
+    ));
+    print_after(done, suffix, buf)
 }
 
-enum PrintMode {
-    Plain,
-    Numbered,
-    List,
+/// How to print lines: as they are, or with `n` numbers, `l` escapes, or
+/// both.
+#[derive(Clone, Copy, Default)]
+struct PrintMode {
+    numbered: bool,
+    escaped: bool,
+}
+
+impl PrintMode {
+    /// Parse a run of `p`, `n` and `l`, each at most once.
+    fn parse(letters: &str) -> Option<PrintMode> {
+        let count = |letter| letters.matches(letter).count();
+        let (p, n, l) = (count('p'), count('n'), count('l'));
+        let valid = !letters.is_empty() && p + n + l == letters.len() && p.max(n).max(l) == 1;
+        valid.then_some(PrintMode {
+            numbered: n == 1,
+            escaped: l == 1,
+        })
+    }
+
+    /// Parse `p`, `n` or `l` as a command, along with its print suffix.
+    fn parse_command(command: &str) -> Option<PrintMode> {
+        let (letter, suffix) = command.split_at_checked(1)?;
+        let mode = PrintMode::parse(letter)?;
+        if suffix.is_empty() {
+            return Some(mode);
+        }
+        let suffix = PrintMode::parse(suffix)?;
+        Some(PrintMode {
+            numbered: mode.numbered || suffix.numbered,
+            escaped: mode.escaped || suffix.escaped,
+        })
+    }
 }
 
 /// Print the addressed lines in `mode` and make the last one current.
@@ -938,7 +1058,7 @@ fn run_print(spec: &Spec, buf: &mut Buffer, mode: PrintMode) -> Action {
             output.push('\n');
         }
         if let Some(line) = buf.line(n) {
-            output.push_str(&format_line(n, line, &mode));
+            output.push_str(&format_line(n, line, mode));
         }
     }
 
@@ -946,11 +1066,16 @@ fn run_print(spec: &Spec, buf: &mut Buffer, mode: PrintMode) -> Action {
     Action::Print(output)
 }
 
-fn format_line(n: usize, line: &str, mode: &PrintMode) -> String {
-    match mode {
-        PrintMode::Plain => line.to_string(),
-        PrintMode::Numbered => format!("{n}\t{line}"),
-        PrintMode::List => render_list_line(line),
+fn format_line(n: usize, line: &str, mode: PrintMode) -> String {
+    let line = if mode.escaped {
+        render_list_line(line)
+    } else {
+        line.to_string()
+    };
+    if mode.numbered {
+        format!("{n}\t{line}")
+    } else {
+        line
     }
 }
 
@@ -1277,7 +1402,7 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             buf.set_current(n);
             match buf.line(n) {
                 Some(line) => match mode {
-                    Some(mode) => Action::Print(format_line(n, line, &mode)),
+                    Some(mode) => Action::Print(format_line(n, line, mode)),
                     None => Action::Confirm(line.to_string()),
                 },
                 None => Action::Error("invalid address".to_string()),
@@ -1330,20 +1455,16 @@ fn parse_suffix(rest: &[u8]) -> Result<(usize, bool, Option<PrintMode>), String>
             _ => return Err("invalid count".to_string()),
         }
     };
-    let mut global = false;
-    let mut mode = None;
-    for &b in &rest[digits..] {
-        match b {
-            b'g' if !global && digits == 0 => global = true,
-            b'p' | b'l' | b'n' if mode.is_none() => {
-                mode = Some(match b {
-                    b'l' => PrintMode::List,
-                    b'n' => PrintMode::Numbered,
-                    _ => PrintMode::Plain,
-                })
-            }
-            _ => return Err(format!("unknown suffix: {}", String::from_utf8_lossy(rest))),
-        }
+    let flags = String::from_utf8_lossy(&rest[digits..]);
+    let global = digits == 0 && flags.contains('g');
+    let print = if global {
+        flags.replacen('g', "", 1)
+    } else {
+        flags.into_owned()
+    };
+    let mode = PrintMode::parse(&print);
+    if mode.is_none() && !print.is_empty() {
+        return Err(format!("unknown suffix: {}", String::from_utf8_lossy(rest)));
     }
     Ok((nth, global, mode))
 }
@@ -1785,7 +1906,7 @@ mod tests {
         for cmd in [",a", ",i", ";a", "$a", ".a", "1,$a"] {
             let mut buf = Buffer::new();
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode(_)),
                 "{cmd}"
             );
             assert_eq!(buf.current(), 0, "{cmd}");
@@ -1806,7 +1927,7 @@ mod tests {
         buf.set_current(1);
         assert!(matches!(
             dispatch("-1a", &mut buf),
-            Action::EnterInputMode { .. }
+            Action::EnterInputMode(_)
         ));
         assert_eq!(buf.current(), 0);
         let mut buf = buf_with(&["a1", "b2"]);
@@ -1966,7 +2087,7 @@ mod tests {
             let mut buf = buf_with(&["one", "two", "three"]);
             buf.set_current(1);
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode(_)),
                 "{cmd}"
             );
             assert_eq!(buf.current(), after, "{cmd}");
@@ -1974,7 +2095,7 @@ mod tests {
         for (cmd, after) in [("0i", 0), ("1i", 0), ("3i", 2)] {
             let mut buf = buf_with(&["one", "two", "three"]);
             assert!(
-                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode { .. }),
+                matches!(dispatch(cmd, &mut buf), Action::EnterInputMode(_)),
                 "{cmd}"
             );
             assert_eq!(buf.current(), after, "{cmd}");
@@ -1992,7 +2113,7 @@ mod tests {
         let mut empty = Buffer::new();
         assert!(matches!(
             dispatch("a", &mut empty),
-            Action::EnterInputMode { .. }
+            Action::EnterInputMode(_)
         ));
         assert!(matches!(dispatch("1a", &mut empty), Action::Error(_)));
     }
@@ -2411,7 +2532,7 @@ mod tests {
     fn append_positions_current_at_the_addressed_line() {
         let mut buf = buf_with(&["x", "y"]);
         let act = dispatch("1a", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode { .. }));
+        assert!(matches!(act, Action::EnterInputMode(_)));
         assert_eq!(buf.current(), 1);
     }
 
@@ -2419,7 +2540,7 @@ mod tests {
     fn insert_positions_current_before_the_addressed_line() {
         let mut buf = buf_with(&["x", "y"]);
         let act = dispatch("2i", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode { .. }));
+        assert!(matches!(act, Action::EnterInputMode(_)));
         assert_eq!(buf.current(), 1);
     }
 
@@ -2434,7 +2555,7 @@ mod tests {
     fn change_deletes_the_range_and_positions_before_it() {
         let mut buf = buf_with(&["a", "b", "c"]);
         let act = dispatch("1,2c", &mut buf);
-        assert!(matches!(act, Action::EnterInputMode { .. }));
+        assert!(matches!(act, Action::EnterInputMode(_)));
         assert_eq!(buf.len(), 1);
         assert_eq!(buf.line(1), Some("c"));
         assert_eq!(buf.current(), 0);
