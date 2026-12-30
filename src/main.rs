@@ -2267,6 +2267,16 @@ mod tests {
         assert!(matches!(act, Action::Error(_)));
     }
 
+    #[test]
+    fn a_replacement_that_names_a_missing_group_keeps_the_digit() {
+        let mut buf = buf_with(&["ab"]);
+        dispatch("s/\\(a\\)b/\\1\\2/", &mut buf);
+        assert_eq!(lines_of(&buf), ["a2"]);
+        // The group is there but took no part in the match.
+        dispatch("s/\\(x\\)*a/<\\1>/", &mut buf);
+        assert_eq!(lines_of(&buf), ["<>2"]);
+    }
+
     // ── u (undo) command ─────────────────────────────────────
 
     #[test]

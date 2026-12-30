@@ -153,6 +153,7 @@ pub struct Regex {
     program: Vec<Step>,
     /// `^` begins the pattern.
     anchored: bool,
+    groups: usize,
     /// The groups that backreferences name.
     referenced: Vec<usize>,
     tried: RefCell<BitSet>,
@@ -164,6 +165,8 @@ pub struct Regex {
 pub struct Match {
     pub start: usize,
     pub end: usize,
+    /// How many groups the pattern has.
+    groups: usize,
     captures: Captures,
 }
 
@@ -220,8 +223,9 @@ fn bracket_end(pattern: &[u8], start: usize) -> Option<usize> {
 
 // ── Parser ───────────────────────────────────────────────────
 
-/// Parse the pattern after any leading `^`.
-fn parse(pattern: &[u8]) -> Result<Vec<Node>, String> {
+/// Parse the pattern after any leading `^`. Returns its pieces and the
+/// number of groups.
+fn parse(pattern: &[u8]) -> Result<(Vec<Node>, usize), String> {
     let mut nodes = Vec::new();
     // The groups still open: each one's number and the nodes before it.
     let mut open: Vec<(usize, Vec<Node>)> = Vec::new();
@@ -306,7 +310,7 @@ fn parse(pattern: &[u8]) -> Result<Vec<Node>, String> {
     if !open.is_empty() {
         return Err("unmatched \\(".to_string());
     }
-    Ok(nodes)
+    Ok((nodes, groups))
 }
 
 /// The first character of `text` as a literal.
@@ -572,7 +576,7 @@ impl Regex {
             [b'^', rest @ ..] => (true, rest),
             _ => (false, pattern),
         };
-        let nodes = parse(rest)?;
+        let (nodes, groups) = parse(rest)?;
         let mut program = Vec::new();
         emit_all(&nodes, &mut program)?;
         program.push(Step::Matched);
@@ -581,6 +585,7 @@ impl Regex {
         Ok(Regex {
             program,
             anchored,
+            groups,
             referenced,
             tried: RefCell::default(),
         })
@@ -701,6 +706,7 @@ impl Regex {
                             longest = Some(Match {
                                 start,
                                 end: at,
+                                groups: self.groups,
                                 captures,
                             });
                         }
@@ -816,7 +822,8 @@ fn atom_width(atom: &Atom, text: &[u8]) -> Option<usize> {
 ///
 /// Handles ed's replacement conventions:
 ///   - `&` is replaced with the entire matched text
-///   - `\1`-`\9` are replaced with captured group contents
+///   - `\1`-`\9` are replaced with captured group contents, or are the
+///     digit if the pattern has no such group
 ///   - `\&` is a literal ampersand
 ///   - `\\` is a literal backslash
 ///   - `\` before any other character is that character
@@ -856,7 +863,9 @@ pub fn expand_replacement(replacement: &[u8], m: &Match, text: &[u8]) -> Vec<u8>
                     }
                     c @ b'1'..=b'9' => {
                         let n = (c - b'0') as usize;
-                        if let Some((s, e)) = m.group(n) {
+                        if n > m.groups {
+                            result.push(c);
+                        } else if let Some((s, e)) = m.group(n) {
                             result.extend_from_slice(&text[s..e]);
                         }
                         i += 2;
