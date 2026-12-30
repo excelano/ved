@@ -135,7 +135,7 @@ The list cannot include `g`, `v`, `u` or a command that quits or edits another f
 
 A backslash at the end of a line also puts a newline in the replacement of `s`, which splits the line.
 
-`e`, `r` and `w` take a `!command` in place of a file: `r !date` reads what the command prints, and `w !sort` sends it the lines, which does not count as saving them. In a shell command `%` stands for the current filename and `\%` for a percent sign. Commands run with `sh`, or with `cmd` on Windows, and ved says so when one fails.
+`e`, `r` and `w` take a `!command` in place of a file: `r !date` reads what the command prints, and `w !sort` sends it the lines, which does not count as saving them. In a shell command `%` stands for the current filename and `\%` for a percent sign. Commands run with `sh`, or with `cmd` on Windows, and ved says so when one fails. A script can run them too, so read a ved script from someone else before you run it.
 
 Any command except `e`, `E`, `q`, `Q`, `r`, `w` and `!` can end in `p`, `n` or `l`, which prints the current line afterwards: `2dp` deletes line 2 and prints the line that took its place. The long names take no suffix.
 
@@ -219,7 +219,7 @@ Pure-stdlib Rust, one module per concern. Zero dependencies, no external crates,
 
 These limitations are inherited from ed and intentional, since changing them would make ved not-an-ed-clone:
 
-- **Newline-only record model.** Lines are delimited by `\n`. A `\r` before the `\n` is the last character of the line, as in ed, so a file with CRLF endings is written back with them, and `l` shows the `\r` as `\015`. The ASCII information separators (RS, GS, FS, US) used in some text formats as record separators do *not* create addressable lines: a file using RS to separate records but no newlines loads as a single ved line. Use `l` to make embedded separators visible within a line.
+- **Newline-only record model.** Lines are delimited by `\n`. A `\r` before the `\n` is the last character of the line, as in ed, so a file with CRLF endings is written back with them, and `l` shows it as `\r`. The ASCII information separators (RS, GS, FS, US) used in some text formats as record separators do *not* create addressable lines: a file using RS to separate records but no newlines loads as a single ved line. Use `l` to make embedded separators visible within a line.
 - **UTF-8 only.** Files are read via `std::fs::read_to_string`, which rejects invalid UTF-8. ved is a text editor, not a binary editor. UTF-8 text with multi-byte characters works; arbitrary binary does not. If a file carries a UTF-16 BOM or looks like UTF-7 (the `+ACI-` escape from Scoutbook exports), ved prints a warning with the `iconv` command needed to convert it. A UTF-16 file does not load. A file with the UTF-7 marker is valid UTF-8 and loads and saves as it is, because ved cannot tell a UTF-7 export from UTF-8 text that happens to contain `+ACI-`.
 
 ## License

@@ -188,6 +188,8 @@ take
 in place of a file.
 Sending the buffer to a command does not count as saving it.
 A command that fails is reported, but is not an error.
+A script can run shell commands too, so read a script from someone else
+before running it.
 An interrupt meant for the command also ends
 .BR ved ,
 and unsaved changes are lost.
