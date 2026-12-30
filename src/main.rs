@@ -961,9 +961,6 @@ fn render_list_line(line: &str) -> String {
 
 const LIST_WIDTH: usize = 76;
 
-/// Load a file into the buffer, appending lines after position
-/// `after` (0 = start of buffer). Sets the filename and returns
-/// the byte count on success.
 /// What `load_file` did. A missing file is not an error: ed remembers
 /// the name so a later `w` creates it, so we report it distinctly.
 enum LoadOutcome {
@@ -971,8 +968,14 @@ enum LoadOutcome {
     NewFile,
 }
 
+/// Append the lines of a file to the buffer and set its filename.
 fn load_file(filename: &str, buf: &mut Buffer) -> Result<LoadOutcome, String> {
     enc::warn_if_non_utf8(filename);
+    // Windows reports a directory as not found if its name ends with a
+    // backslash.
+    if std::path::Path::new(filename).is_dir() {
+        return Err(format!("cannot open {filename}: is a directory"));
+    }
     let content = match std::fs::read_to_string(filename) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
