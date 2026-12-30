@@ -5,8 +5,8 @@
 // Built with AI assistance (Claude, Anthropic)
 
 use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Run {
@@ -16,33 +16,9 @@ struct Run {
 }
 
 fn run(args: &[&str], content: &str, script: &str) -> Run {
-    // Parallel scripts can start on the same clock tick.
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("ved_cli_{}_{nanos}_{id}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir();
     std::fs::write(dir.join("f.txt"), content).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ved"))
-        .args(args)
-        .arg("f.txt")
-        .current_dir(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = ved_in(&dir, &[args, &["f.txt"]].concat(), script);
     let file = std::fs::read_to_string(dir.join("f.txt")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     Run {
@@ -50,6 +26,33 @@ fn run(args: &[&str], content: &str, script: &str) -> Run {
         status: out.status.code().unwrap(),
         file,
     }
+}
+
+fn temp_dir() -> PathBuf {
+    // Parallel scripts can start on the same clock tick.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ved_cli_{}_{nanos}_{id}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn ved_in(dir: &Path, args: &[&str], script: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ved"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // ved can exit without reading its input.
+    let _ = child.stdin.take().unwrap().write_all(script.as_bytes());
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -497,4 +500,140 @@ fn a_command_that_takes_no_address_refuses_one() {
             assert_eq!((r.stdout, r.status), (expected, 1), "{address}{command}");
         }
     }
+}
+
+#[test]
+fn e_on_a_modified_buffer_warns_once_and_then_discards_the_changes() {
+    let r = run(&["-s"], "a\nb\n", "1d\ne\n,p\nQ\n");
+    assert_eq!(r.stdout, "? warning: buffer modified\nb\n");
+    let r = run(&["-s"], "a\nb\n", "1d\ne\ne\n,p\nq\n");
+    assert_eq!(r.stdout, "? warning: buffer modified\na\nb\n");
+    // Another command in between brings the warning back.
+    let r = run(&["-s"], "a\nb\n", "1d\ne\n1p\ne\n,p\nQ\n");
+    let warning = "? warning: buffer modified\n";
+    assert_eq!(r.stdout, format!("{warning}b\n{warning}b\n"));
+}
+
+#[test]
+fn a_write_that_fails_leaves_the_buffer_unsaved() {
+    let r = run(&["-s"], "a\nb\n", "1d\nw no/such/dir\nq\n,p\nw\nq\n");
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("? cannot write no/such/dir"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(lines[1..], ["? warning: buffer modified", "b"]);
+    assert_eq!((r.file.as_str(), r.status), ("b\n", 1));
+}
+
+#[test]
+fn enter_prints_the_next_line_and_stops_at_the_last() {
+    let r = run(&["-s"], "a\nb\nc\n", "1\n\n\n\n.=\nq\n");
+    assert_eq!(r.stdout, "a\nb\nc\n? invalid address\n3\n");
+    let r = run(&["-s"], "", "\nq\n");
+    assert_eq!(r.stdout, "? invalid address\n");
+}
+
+#[test]
+fn end_of_input_ends_the_text() {
+    let warning = "? warning: buffer modified\n";
+    for (script, line) in [("1ap\nx\n", "x\n"), ("2,3cp\n", "d\n"), ("2ip\n", "b\n")] {
+        let r = run(&["-s"], "a\nb\nc\nd\n", script);
+        let warning = if script == "2ip\n" { "" } else { warning };
+        assert_eq!(r.stdout, format!("{line}{warning}"), "{script}");
+    }
+}
+
+#[test]
+fn the_long_names_of_p_n_and_l_print() {
+    let r = run(&["-s"], "a\nb\n", ",print\n2number\n2list\nq\n");
+    assert_eq!(r.stdout, "a\nb\n2\tb\nb$\n");
+}
+
+#[test]
+fn m_and_t_refuse_a_range_as_the_destination() {
+    for command in ["1m2,3", "1t2,3"] {
+        let r = run(&["-s"], "a\nb\nc\n", &format!("{command}\n,p\nq\n"));
+        assert_eq!(
+            r.stdout, "? destination must be a single address\na\nb\nc\n",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_does_not_exist_is_created_by_w() {
+    let dir = temp_dir();
+    let out = ved_in(&dir, &["new.txt"], "a\nhello\n.\nw\nq\n");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("new.txt: new file\n"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0));
+    let file = std::fs::read_to_string(dir.join("new.txt")).unwrap();
+    assert_eq!(file, "hello\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_read_as_utf_8_is_not_overwritten() {
+    let dir = temp_dir();
+    for (content, encoding) in [
+        (&b"\xff\xfeh\0i\0"[..], "UTF-16LE"),
+        (b"\xfe\xff\0h\0i", "UTF-16BE"),
+        (b"caf\xe9\n", ""),
+    ] {
+        std::fs::write(dir.join("f.txt"), content).unwrap();
+        let out = ved_in(&dir, &["-s", "f.txt"], "a\nx\n.\nw\nQ\n");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with("? cannot open f.txt"), "{stdout}");
+        assert!(stdout.ends_with("? no current filename\n"), "{stdout}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(encoding), "{stderr}");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read(dir.join("f.txt")).unwrap(), content);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_command_line_options_exit_as_documented() {
+    let dir = temp_dir();
+    let version = format!("ved {}\n", env!("CARGO_PKG_VERSION"));
+    for (option, start) in [
+        ("--version", version.as_str()),
+        ("-V", version.as_str()),
+        ("--help", "ved - the verbose ed\n"),
+        ("-h", "ved - the verbose ed\n"),
+    ] {
+        let out = ved_in(&dir, &[option], "");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with(start), "{option}: {stdout}");
+        assert_eq!(out.status.code(), Some(0), "{option}");
+    }
+    let out = ved_in(&dir, &["--no-such-option"], "");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("--no-such-option"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_output_that_is_not_utf_8_leaves_the_buffer_alone() {
+    for command in ["r", "e"] {
+        let script = format!("{command} !printf '\\377'\n,p\nq\n");
+        let r = run(&["-s"], "a\n", &script);
+        let error = "? the command's output is not UTF-8\n";
+        assert_eq!(r.stdout, format!("{error}a\n"), "{command}");
+        assert_eq!(r.status, 1, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_command_stopped_by_a_signal_is_reported() {
+    let r = run(&[], "a\n", "!kill -9 $$\nq\n");
+    assert_eq!(r.stdout, "2\nstopped by a signal\n!\n");
+    assert_eq!(r.status, 0);
 }
