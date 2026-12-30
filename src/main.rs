@@ -411,6 +411,12 @@ fn run_command(cmd: &str, buf: &mut Buffer) -> Action {
 
 /// Run a command whose addresses and print suffix have been split off.
 fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
+    if !spec.is_empty()
+        && let Some(name) = without_addresses(rest)
+    {
+        return Action::Error(format!("{name} takes no address"));
+    }
+
     // Stage one: commands that take no arguments after the letter.
     // Exact-match these so we don't have to deal with `q` matching
     // the front of `quit`.
@@ -465,9 +471,7 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
         "H" => return Action::ToggleErrorExplanations,
         "help" => return run_help(),
         "u" | "undo" => {
-            return if !spec.is_empty() {
-                Action::Error("u takes no address".to_string())
-            } else if buf.undo() {
+            return if buf.undo() {
                 Action::Confirm("undid the last change".to_string())
             } else {
                 Action::Error("nothing to undo".to_string())
@@ -503,7 +507,6 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
         'g' => run_global(spec, buf, args, false),
         'v' => run_global(spec, buf, args, true),
         's' => run_substitute(spec, buf, args),
-        '!' if !spec.is_empty() => Action::Error("! takes no address".to_string()),
         '!' => run_shell(buf, args),
         'w' => match args.strip_prefix('q') {
             Some(file) if file.trim_start().starts_with('!') => {
@@ -521,6 +524,19 @@ fn run_addressed(spec: &Spec, rest: &str, buf: &mut Buffer) -> Action {
         't' => run_transfer(spec, buf, args),
         _ => Action::Error(format!("unknown command: {rest}")),
     }
+}
+
+/// The name of the command, if it is one that takes no address.
+fn without_addresses(command: &str) -> Option<&str> {
+    if command.starts_with('!') {
+        return Some("!");
+    }
+    let name = command.split_whitespace().next()?;
+    matches!(
+        name,
+        "e" | "edit" | "E" | "h" | "H" | "help" | "q" | "quit" | "Q" | "u" | "undo"
+    )
+    .then_some(name)
 }
 
 /// Split the `p`, `n` or `l` suffix off a command that takes no arguments:

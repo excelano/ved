@@ -472,3 +472,29 @@ fn a_suffix_that_cannot_be_used_is_an_error() {
         assert_eq!((r.file.as_str(), r.status), (file, 1), "{command}");
     }
 }
+
+#[test]
+fn a_command_that_takes_no_address_refuses_one() {
+    for (command, name) in [
+        ("q", "q"),
+        ("quit", "quit"),
+        ("Q", "Q"),
+        ("e f.txt", "e"),
+        ("edit f.txt", "edit"),
+        ("E f.txt", "E"),
+        ("h", "h"),
+        ("hp", "h"),
+        ("H", "H"),
+        ("help", "help"),
+        ("u", "u"),
+        ("undo", "undo"),
+        ("!echo x", "!"),
+    ] {
+        for address in ["2", "1,2", ","] {
+            let script = format!("1d\n{address}{command}\n,p\nQ\n");
+            let r = run(&["-s"], "a\nb\nc\n", &script);
+            let expected = format!("? {name} takes no address\nb\nc\n");
+            assert_eq!((r.stdout, r.status), (expected, 1), "{address}{command}");
+        }
+    }
+}
