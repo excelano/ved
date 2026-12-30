@@ -536,17 +536,12 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     // its line, so a command that inserts, deletes or moves lines
     // leaves the remaining marks on the lines they were set on.
     buf.clear_marks();
-    let mut any = false;
     for n in range.start..=range.end {
         if let Some(line) = buf.line(n)
             && re.find(line.as_bytes()).is_some() != invert
         {
             buf.set_mark(n, true);
-            any = true;
         }
-    }
-    if !any {
-        return Action::Error("no match".to_string());
     }
 
     // A plain `d` deletes only the marked lines, so delete them bottom
@@ -1964,10 +1959,16 @@ mod tests {
     }
 
     #[test]
-    fn global_with_no_matches_errors() {
-        let mut buf = buf_with(&["x", "y"]);
-        let act = dispatch("g/zzz/p", &mut buf);
-        assert!(matches!(act, Action::Error(_)));
+    fn global_with_no_selected_lines_preserves_dot_and_the_buffer() {
+        for cmd in ["g/zzz/p", "v/./d", "1,2g/c/s/c/X/", "2,3v/[bc]/"] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            buf.set_current(2);
+            buf.mark_saved();
+            assert!(matches!(dispatch(cmd, &mut buf), Action::Done), "{cmd}");
+            assert_eq!(buf.current(), 2, "{cmd}");
+            assert_eq!(lines_of(&buf), ["a", "b", "c"], "{cmd}");
+            assert!(!buf.is_modified(), "{cmd}");
+        }
     }
 
     #[test]
