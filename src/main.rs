@@ -681,9 +681,10 @@ fn run_join(spec: &Spec, buf: &mut Buffer) -> Action {
 
 /// Move the addressed range to after a destination address.
 /// `2,4m6` moves lines 2-4 to after line 6. The destination may be
-/// 0 ("before line 1") so a range can be moved to the top. ed
-/// forbids moving a range into itself, so dest in `[start, end]`
-/// is an error.
+/// 0 ("before line 1") so a range can be moved to the top. A
+/// destination inside the range is an error, except its last line,
+/// which leaves the text as it is. POSIX makes that an error too, but
+/// GNU ed accepts it.
 fn run_move(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
     let range = match spec.resolve(buf) {
         Ok(r) => r,
@@ -693,7 +694,7 @@ fn run_move(spec: &Spec, buf: &mut Buffer, dest_arg: &str) -> Action {
         Ok((d, _)) => d,
         Err(e) => return Action::Error(e),
     };
-    if dest >= range.start && dest <= range.end {
+    if dest >= range.start && dest < range.end {
         return Action::Error("invalid destination".to_string());
     }
     let count = range.end - range.start + 1;
@@ -2117,6 +2118,30 @@ mod tests {
         assert_eq!(buf.line(2), Some("b"));
         assert_eq!(buf.line(3), Some("c"));
         assert_eq!(buf.line(4), Some("d"));
+    }
+
+    #[test]
+    fn move_to_after_its_own_last_line_keeps_the_order() {
+        for (cmd, current) in [("2m2", 2), ("1,2m2", 2), ("1,3m$", 3)] {
+            let mut buf = buf_with(&["a", "b", "c"]);
+            assert!(
+                matches!(dispatch(cmd, &mut buf), Action::Confirm(_)),
+                "{cmd}"
+            );
+            assert_eq!(lines_of(&buf), ["a", "b", "c"], "{cmd}");
+            assert_eq!(buf.current(), current, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn global_move_in_place_visits_every_marked_line() {
+        let mut buf = buf_with(&["a", "b", "c"]);
+        let Action::Batch(moves) = dispatch("1,2g/./m.", &mut buf) else {
+            panic!("expected one confirmation per marked line");
+        };
+        assert_eq!(moves.len(), 2);
+        assert_eq!(lines_of(&buf), ["a", "b", "c"]);
+        assert_eq!(buf.current(), 2);
     }
 
     #[test]
