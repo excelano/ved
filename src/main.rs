@@ -1177,7 +1177,8 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             None => return Action::Error("unterminated pattern".to_string()),
         };
 
-        let (replacement, rest) = scan_delimited(rest, delim).unwrap_or((rest, &[]));
+        // Leaving out the closing delimiter prints the line, as `p` does.
+        let (replacement, rest) = scan_delimited(rest, delim).unwrap_or((rest, b"p"));
 
         let replacement = if replacement == b"%" {
             match buf.last_subst() {
@@ -2705,7 +2706,7 @@ mod tests {
     #[test]
     fn substitute_without_its_closing_delimiter_runs_to_the_end_of_the_line() {
         let mut buf = buf_with(&["abc"]);
-        assert!(matches!(dispatch("s/a/b", &mut buf), Action::Confirm(ref l) if l == "bbc"));
+        assert!(matches!(dispatch("s/a/b", &mut buf), Action::Print(ref l) if l == "bbc"));
         let mut buf = buf_with(&["abc"]);
         dispatch("s/b/", &mut buf);
         assert_eq!(buf.line(1), Some("ac"));

@@ -305,3 +305,12 @@ fn w_to_another_file_keeps_the_remembered_filename() {
     let r = run(&["-s"], "a\nb\n", "1d\nw\n1d\nwq other.txt\n");
     assert_eq!((r.file.as_str(), r.status), ("b\n", 0));
 }
+
+#[test]
+fn s_without_its_closing_delimiter_prints_the_line() {
+    for args in [&["-s"][..], &[]] {
+        let r = run(args, "a\nb\n", "1s/a/x\n2s/b/\nQ\n");
+        let count = if args.is_empty() { "4\n" } else { "" };
+        assert_eq!(r.stdout, format!("{count}x\n\n"));
+    }
+}
