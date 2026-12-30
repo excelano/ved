@@ -146,22 +146,25 @@ A search address's closing delimiter can be omitted if the pattern runs to the e
 
 ## Regular expressions
 
-ved implements the core of POSIX Basic Regular Expressions (BRE) with its own engine. No external regex library.
+ved implements POSIX Basic Regular Expressions (BRE) with its own engine. No external regex library.
 
 | Syntax | Meaning |
 |---|---|
 | `.` | Any single character |
-| `*` | Zero or more of the preceding element |
+| `*` | Zero or more of the preceding character, class, group or backreference |
+| `\{2\}` / `\{2,\}` / `\{2,5\}` | Exactly 2, at least 2, or 2 to 5 of it (counts go up to 255) |
 | `^` / `$` | Start / end of line anchors |
 | `[abc]` | Character class: matches a, b, or c |
 | `[^abc]` | Negated class: matches anything except a, b, c |
-| `[a-z]` | Range: matches any lowercase letter from a to z |
+| `[a-z]` | Range: any character from a to z |
 | `[[:alpha:]]` | Named class: `alpha`, `digit`, `alnum`, `upper`, `lower`, `space`, `blank`, `punct`, `cntrl`, `graph`, `print` or `xdigit` |
 | `\(...\)` | Capturing group |
 | `\1` ... `\9` | Backreference to captured group |
 | `\0NN` | Octal byte literal (3-digit, leading zero, range `\000`-`\077`) |
 
 A named class can sit beside other members, as in `[[:alpha:]_-]`, and includes accented and non-Latin letters; `digit` and `xdigit` are ASCII only.
+
+Of the matches that start earliest in the line, the longest wins. A group that repeats keeps what it matched last.
 
 A pattern ved cannot use, such as one with an unclosed bracket, is an error that says what is wrong. So are GNU's word boundaries `\<` and `\>`, which are not in POSIX.
 

@@ -316,7 +316,7 @@ fn search(pattern: &[u8], forward: bool, buf: &mut Buffer) -> Result<usize, Stri
             n - 1
         };
         if let Some(line) = buf.line(n)
-            && re.find(line.as_bytes()).is_some()
+            && re.find(line.as_bytes())?.is_some()
         {
             return Ok(n);
         }

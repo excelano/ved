@@ -537,10 +537,14 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
     // its mark and is not visited, as in ed.
     buf.clear_marks();
     for n in range.start..=range.end {
-        if let Some(line) = buf.line(n)
-            && re.find(line.as_bytes()).is_some() != invert
-        {
-            buf.set_mark(n, true);
+        let line = buf.line(n).unwrap_or_default();
+        match re.find(line.as_bytes()) {
+            Ok(found) if found.is_some() != invert => buf.set_mark(n, true),
+            Ok(_) => {}
+            Err(e) => {
+                buf.clear_marks();
+                return Action::Error(e);
+            }
         }
     }
 
@@ -988,6 +992,10 @@ fn run_substitute(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
             subst.nth,
             subst.global,
         );
+        let new_line = match new_line {
+            Ok(new_line) => new_line,
+            Err(e) => return Action::Error(e),
+        };
 
         if let Some(new_bytes) = new_line {
             // Always valid UTF-8: `line_bytes` and `replacement` are
@@ -1092,7 +1100,7 @@ fn substitute(
     replacement: &[u8],
     nth: usize,
     global: bool,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, String> {
     let mut result = Vec::new();
     let mut copied = 0;
     let mut search = 0;
@@ -1101,7 +1109,7 @@ fn substitute(
     let mut replaced = false;
 
     while search <= text.len() {
-        let Some(m) = re.find_at(text, search) else {
+        let Some(m) = re.find_at(text, search)? else {
             break;
         };
         let step = if m.start == m.end {
@@ -1128,10 +1136,10 @@ fn substitute(
     }
 
     if !replaced {
-        return None;
+        return Ok(None);
     }
     result.extend_from_slice(&text[copied..]);
-    Some(result)
+    Ok(Some(result))
 }
 
 /// Write the addressed range to a file. Empty spec defaults to the

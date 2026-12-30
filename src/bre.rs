@@ -1,37 +1,25 @@
-// ved's BRE engine — compiled, with capturing groups and
-// backreferences.
+// ved's BRE engine: compiles a pattern to a small program and runs it
+// with backtracking, with capturing groups and backreferences.
 //
-// Step 1 was a direct port of Pike's recursive matcher: three
-// functions, no compile step, the pattern itself is the program.
-// That original is preserved in git history (commit c53f626).
-//
-// Step 2 introduced a compile step (closer to Ken Thompson's
-// original ed) and bracket expressions ([abc], [^abc], [a-z]).
-//
-// Step 3 wrapped the compiled form in a Regex struct, returning
-// match positions via a Match struct.
-//
-// Step 4 added capturing groups: \(...\) in BRE syntax. The
-// compiler emits GroupStart/GroupEnd markers, and a small Caps
-// struct threads through the recursion by value so that failed
-// branches automatically discard partial captures.
-//
-// Step 5 added backreferences: \1-\9 in the pattern replay
-// whatever the corresponding group captured. The match functions
-// now receive full_text so backreferences can look up captured
-// substrings from earlier in the input.
-//
-// Known limitation: \(...\)* (star applied to a whole group) is
-// not yet supported. Star can only apply to a single atom. This
-// is uncommon in ed usage and can be added later if needed.
+// The matcher remembers the states in which it has had a choice, a state
+// being a place in the program and a place in the text, and never tries
+// one twice. Every loop goes through a choice, so it cannot run forever. That
+// bounds the work by the size of the pattern times the length of the
+// line, however repeats are nested. With a backreference the outcome also
+// depends on what the groups hold, so the groups are part of the state;
+// the number of states can then explode, and the matcher gives up at a
+// limit.
 //
 // Author: David M. Anderson
 // Built with AI assistance (Claude, Anthropic)
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 /// One matchable thing: a literal character, any-character wildcard,
 /// or a bracket character class. Each consumes one whole character,
 /// however many bytes its UTF-8 form has.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Atom {
     Literal(Vec<u8>),
     Dot,
@@ -40,7 +28,7 @@ enum Atom {
 
 /// What a bracket expression lists: characters from one to another, or a
 /// named class such as `[:alpha:]`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Member {
     Range(char, char),
     Named(fn(char) -> bool),
@@ -95,45 +83,79 @@ fn char_at(text: &[u8]) -> char {
         .unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
-/// One element of a compiled pattern.
-#[derive(Debug)]
-enum Element {
-    One(Atom),
-    Star(Atom),
-    Caret,
-    Dollar,
-    GroupStart(usize),
-    GroupEnd(usize),
-    BackRef(usize),
-}
-
 /// The number of capturing groups a BRE can address, as \1-\9.
 const NGROUPS: usize = 9;
 
-/// Capture state for up to 9 groups, threaded through matching
-/// by value. Small enough to copy on every recursive call (9
-/// usizes + 9 usizes + 9 bools = ~153 bytes).
-#[derive(Debug, Clone, Copy)]
-struct Caps {
-    start: [usize; NGROUPS],
-    end: [usize; NGROUPS],
-    valid: [bool; NGROUPS],
+/// POSIX's RE_DUP_MAX: the highest count `\{n\}` accepts.
+const MAX_REPEAT: usize = 255;
+
+/// Limits that keep a pattern from exhausting memory or the stack.
+const MAX_PROGRAM: usize = 50_000;
+const MAX_NESTING: usize = 50;
+
+/// Limits on matching with backreferences: states remembered for one
+/// starting point, and choices made in one search.
+const MAX_STATES: usize = 500_000;
+const MAX_CHOICES: usize = 50_000_000;
+
+/// A parsed piece of a pattern.
+#[derive(Debug)]
+enum Node {
+    Atom(Atom),
+    LineEnd,
+    BackRef(usize),
+    Group {
+        n: usize,
+        /// The highest-numbered group inside this one, or `n`.
+        last_inside: usize,
+        nodes: Vec<Node>,
+    },
+    Repeat {
+        node: Box<Node>,
+        min: usize,
+        max: Option<usize>,
+    },
 }
 
-impl Caps {
-    fn new() -> Self {
-        Caps {
-            start: [0; NGROUPS],
-            end: [0; NGROUPS],
-            valid: [false; NGROUPS],
-        }
-    }
+/// One step of a compiled pattern. Targets are indexes into the program.
+#[derive(Debug)]
+enum Step {
+    Atom(Atom),
+    LineEnd,
+    BackRef(usize),
+    GroupStart {
+        n: usize,
+        last_inside: usize,
+    },
+    GroupEnd(usize),
+    /// Go on only if the group just closed is not empty.
+    NotEmpty(usize),
+    /// Try `first`, then `second`.
+    Split {
+        first: usize,
+        second: usize,
+    },
+    Jump(usize),
+    Matched,
+}
+
+/// The byte ranges the groups have captured, and where the open ones
+/// began.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Captures {
+    starts: [usize; NGROUPS],
+    ranges: [Option<(usize, usize)>; NGROUPS],
 }
 
 /// A compiled BRE pattern, ready for matching.
 #[derive(Debug)]
 pub struct Regex {
-    elements: Vec<Element>,
+    program: Vec<Step>,
+    /// `^` begins the pattern.
+    anchored: bool,
+    /// The groups that backreferences name.
+    referenced: Vec<usize>,
+    tried: RefCell<BitSet>,
 }
 
 /// The result of a successful match: byte offsets into the text,
@@ -142,7 +164,7 @@ pub struct Regex {
 pub struct Match {
     pub start: usize,
     pub end: usize,
-    caps: Caps,
+    captures: Captures,
 }
 
 impl Match {
@@ -150,11 +172,7 @@ impl Match {
     /// Returns None if the group wasn't part of the pattern or
     /// didn't participate in the match.
     pub fn group(&self, n: usize) -> Option<(usize, usize)> {
-        if (1..=NGROUPS).contains(&n) && self.caps.valid[n - 1] {
-            Some((self.caps.start[n - 1], self.caps.end[n - 1]))
-        } else {
-            None
-        }
+        *self.captures.ranges.get(n.checked_sub(1)?)?
     }
 }
 
@@ -200,280 +218,159 @@ fn bracket_end(pattern: &[u8], start: usize) -> Option<usize> {
     Some(i + 1)
 }
 
-// ── Compiler ─────────────────────────────────────────────────
+// ── Parser ───────────────────────────────────────────────────
 
-impl Regex {
-    /// Compile a BRE pattern from raw bytes, or say what is wrong with it.
-    pub fn compile(pattern: &[u8]) -> Result<Regex, String> {
-        let mut elements = Vec::new();
-        let mut i = 0;
-        let mut group_num: usize = 0;
-        let mut group_stack: Vec<usize> = Vec::new();
+/// Parse the pattern after any leading `^`.
+fn parse(pattern: &[u8]) -> Result<Vec<Node>, String> {
+    let mut nodes = Vec::new();
+    // The groups still open: each one's number and the nodes before it.
+    let mut open: Vec<(usize, Vec<Node>)> = Vec::new();
+    let mut groups = 0;
+    let mut i = 0;
 
-        // ^ only anchors at the very start of the pattern.
-        if i < pattern.len() && pattern[i] == b'^' {
-            elements.push(Element::Caret);
-            i += 1;
-        }
-
-        while i < pattern.len() {
+    while i < pattern.len() {
+        match &pattern[i..] {
             // $ only anchors at the very end of the pattern.
-            if pattern[i] == b'$' && i + 1 == pattern.len() {
-                elements.push(Element::Dollar);
+            b"$" => {
+                nodes.push(Node::LineEnd);
                 i += 1;
-                continue;
             }
-
-            // Backslash sequences: \( \) for groups, \1-\9 for
-            // backreferences, \0NN for octal byte literal, \X for
-            // literal X.
-            if pattern[i] == b'\\' {
-                if i + 1 == pattern.len() {
-                    return Err("trailing backslash".to_string());
-                }
-                // \0NN — 3-digit octal byte literal. Leading 0 only
-                // (so \1..\9 stay reserved for backreferences). Two
-                // octal digits after the leading zero cover 0-077.
-                if pattern[i + 1] == b'0'
-                    && i + 4 <= pattern.len()
-                    && (b'0'..=b'7').contains(&pattern[i + 2])
-                    && (b'0'..=b'7').contains(&pattern[i + 3])
-                {
-                    let byte = (pattern[i + 2] - b'0') * 8 + (pattern[i + 3] - b'0');
-                    let atom = Atom::Literal(vec![byte]);
-                    i += 4;
-                    if i < pattern.len() && pattern[i] == b'*' {
-                        elements.push(Element::Star(atom));
-                        i += 1;
-                    } else {
-                        elements.push(Element::One(atom));
-                    }
-                    continue;
-                }
-                match pattern[i + 1] {
-                    b'(' => {
-                        group_num += 1;
-                        group_stack.push(group_num);
-                        elements.push(Element::GroupStart(group_num));
-                        i += 2;
-                        continue;
-                    }
-                    b')' => {
-                        let n = group_stack.pop().ok_or("unmatched \\)")?;
-                        elements.push(Element::GroupEnd(n));
-                        i += 2;
-                        continue;
-                    }
-                    c @ b'1'..=b'9' => {
-                        let n = (c - b'0') as usize;
-                        if n > group_num || group_stack.contains(&n) {
-                            return Err(format!("invalid back reference: \\{n}"));
-                        }
-                        elements.push(Element::BackRef(n));
-                        i += 2;
-                        continue;
-                    }
-                    c @ (b'<' | b'>') => {
-                        return Err(format!("\\{} is not supported", c as char));
-                    }
-                    _ => {
-                        // \X is literal X (handles \., \*, \[, \\, etc.)
-                        let (atom, next) = parse_literal(pattern, i + 1);
-                        i = next;
-                        if i < pattern.len() && pattern[i] == b'*' {
-                            elements.push(Element::Star(atom));
-                            i += 1;
-                        } else {
-                            elements.push(Element::One(atom));
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // Parse one atom.
-            let (atom, next) = parse_atom(pattern, i)?;
-            i = next;
-
-            // If followed by *, wrap in Star; otherwise One.
-            if i < pattern.len() && pattern[i] == b'*' {
-                elements.push(Element::Star(atom));
+            // At the start of the pattern or of a group, * is literal.
+            [b'*', ..] if !nodes.is_empty() => {
+                repeat_last(&mut nodes, 0, None)?;
                 i += 1;
-            } else {
-                elements.push(Element::One(atom));
             }
-        }
-
-        if !group_stack.is_empty() {
-            return Err("unmatched \\(".to_string());
-        }
-        Ok(Regex { elements })
-    }
-
-    // ── Matcher ──────────────────────────────────────────────
-
-    /// Search for this pattern anywhere in `text`. Returns the
-    /// position of the first match, or None.
-    ///
-    /// The search only tries starting offsets on a UTF-8 character
-    /// boundary. `.` and bracket atoms are width-aware once a match
-    /// attempt is under way, but that alone isn't enough: a failed
-    /// attempt starting at a real character boundary can still fail
-    /// deep enough into the pattern that, without this, the next
-    /// byte tried would land mid-character — and Dot's fallback for
-    /// a non-lead byte (see `utf8_len`) would then happily accept
-    /// it, returning a match that starts or ends mid-character after
-    /// all. Skipping straight to the next boundary closes that.
-    pub fn find(&self, text: &[u8]) -> Option<Match> {
-        self.find_at(text, 0)
-    }
-
-    /// Find the leftmost match in `text` that starts at or after
-    /// `start`, which must be a character boundary. The whole line is
-    /// the context, so `^` matches only at offset 0 and offsets in the
-    /// result are offsets into `text`.
-    pub fn find_at(&self, text: &[u8], start: usize) -> Option<Match> {
-        let elements = &self.elements;
-        let anchored = !elements.is_empty() && matches!(elements[0], Element::Caret);
-        let elems = if anchored { &elements[1..] } else { elements };
-        if anchored && start > 0 {
-            return None;
-        }
-
-        let mut offset = start;
-        loop {
-            let caps = Caps::new();
-            if let Some((len, caps)) = self.match_here(elems, &text[offset..], offset, caps, text) {
-                return Some(Match {
-                    start: offset,
-                    end: offset + len,
-                    caps,
+            [b'\\', b'{', ..] => {
+                let (min, max, next) = parse_interval(pattern, i)?;
+                repeat_last(&mut nodes, min, max)?;
+                i = next;
+            }
+            [b'\\', b'(', ..] => {
+                if open.len() == MAX_NESTING {
+                    return Err("groups nested too deeply".to_string());
+                }
+                groups += 1;
+                open.push((groups, std::mem::take(&mut nodes)));
+                i += 2;
+            }
+            [b'\\', b')', ..] => {
+                let (n, before) = open.pop().ok_or("unmatched \\)")?;
+                let inside = std::mem::replace(&mut nodes, before);
+                nodes.push(Node::Group {
+                    n,
+                    last_inside: groups,
+                    nodes: inside,
                 });
+                i += 2;
             }
-            if anchored || offset >= text.len() {
-                return None;
+            [b'\\', c @ b'1'..=b'9', ..] => {
+                let n = (c - b'0') as usize;
+                if n > groups || open.iter().any(|(open, _)| *open == n) {
+                    return Err(format!("invalid back reference: \\{n}"));
+                }
+                nodes.push(Node::BackRef(n));
+                i += 2;
             }
-            offset += utf8_len(text[offset]).min(text.len() - offset);
+            // \0NN is an octal byte. The leading 0 keeps \1-\9 for
+            // backreferences and the range to 0-077.
+            [b'\\', b'0', high @ b'0'..=b'7', low @ b'0'..=b'7', ..] => {
+                let byte = (high - b'0') * 8 + (low - b'0');
+                nodes.push(Node::Atom(Atom::Literal(vec![byte])));
+                i += 4;
+            }
+            [b'\\', c @ (b'<' | b'>'), ..] => {
+                return Err(format!("\\{} is not supported", *c as char));
+            }
+            b"\\" => return Err("trailing backslash".to_string()),
+            // Any other escaped character is that character.
+            [b'\\', rest @ ..] => {
+                nodes.push(Node::Atom(literal(rest)));
+                i += 1 + char_width(rest);
+            }
+            [b'.', ..] => {
+                nodes.push(Node::Atom(Atom::Dot));
+                i += 1;
+            }
+            [b'[', ..] => {
+                let (atom, next) = parse_bracket(pattern, i)?;
+                nodes.push(Node::Atom(atom));
+                i = next;
+            }
+            rest => {
+                nodes.push(Node::Atom(literal(rest)));
+                i += char_width(rest);
+            }
         }
     }
 
-    /// Try to match `elements` at the beginning of `text`.
-    /// `pos` is the absolute offset in the original text (needed
-    /// for recording group boundaries). `full_text` is the
-    /// complete original input (needed for backreference lookups).
-    /// Returns the number of bytes consumed and the capture state
-    /// on success.
-    fn match_here(
-        &self,
-        elements: &[Element],
-        text: &[u8],
-        pos: usize,
-        caps: Caps,
-        full_text: &[u8],
-    ) -> Option<(usize, Caps)> {
-        if elements.is_empty() {
-            return Some((0, caps));
-        }
-        match &elements[0] {
-            Element::Dollar => {
-                if text.is_empty() {
-                    Some((0, caps))
-                } else {
-                    None
-                }
-            }
-            Element::Caret => None,
-            Element::GroupStart(n) => {
-                let mut caps = caps;
-                // Only \1-\9 are addressable, so Caps has nine slots.
-                // A tenth group still delimits, it just isn't recorded.
-                if *n <= NGROUPS {
-                    caps.start[n - 1] = pos;
-                }
-                self.match_here(&elements[1..], text, pos, caps, full_text)
-            }
-            Element::GroupEnd(n) => {
-                let mut caps = caps;
-                if *n <= NGROUPS {
-                    caps.end[n - 1] = pos;
-                    caps.valid[n - 1] = true;
-                }
-                self.match_here(&elements[1..], text, pos, caps, full_text)
-            }
-            Element::BackRef(n) => {
-                if !caps.valid[n - 1] {
-                    return None;
-                }
-                let captured = &full_text[caps.start[n - 1]..caps.end[n - 1]];
-                if text.starts_with(captured) {
-                    let clen = captured.len();
-                    self.match_here(&elements[1..], &text[clen..], pos + clen, caps, full_text)
-                        .map(|(len, caps)| (len + clen, caps))
-                } else {
-                    None
-                }
-            }
-            Element::Star(atom) => {
-                self.match_star(atom, &elements[1..], text, pos, caps, full_text)
-            }
-            Element::One(atom) => match atom_width(atom, text) {
-                Some(w) => self
-                    .match_here(&elements[1..], &text[w..], pos + w, caps, full_text)
-                    .map(|(len, caps)| (len + w, caps)),
-                None => None,
-            },
-        }
+    if !open.is_empty() {
+        return Err("unmatched \\(".to_string());
     }
+    Ok(nodes)
+}
 
-    /// POSIX BRE leftmost-longest semantics: consume as many
-    /// `atom` matches (repetitions) as possible, then back off one
-    /// repetition at a time until the remaining elements match.
-    /// Backing off by a whole repetition rather than a byte matters
-    /// once `atom` can be more than one byte wide (`.` or a bracket
-    /// expression over a multi-byte character) — dropping a single
-    /// byte would leave the next attempt starting mid-character.
-    /// Returns total bytes consumed and captures on success.
-    fn match_star(
-        &self,
-        atom: &Atom,
-        elements: &[Element],
-        text: &[u8],
-        pos: usize,
-        caps: Caps,
-        full_text: &[u8],
-    ) -> Option<(usize, Caps)> {
-        // offsets[k] = bytes consumed by k repetitions of `atom`.
-        let mut offsets = vec![0];
-        let mut total = 0;
-        while let Some(w) = atom_width(atom, &text[total..]) {
-            total += w;
-            offsets.push(total);
+/// The first character of `text` as a literal.
+fn literal(text: &[u8]) -> Atom {
+    Atom::Literal(text[..char_width(text)].to_vec())
+}
+
+/// Make the last node repeat. `**` means the same as `*`; POSIX leaves
+/// one repeat straight after another undefined, and ved refuses the rest.
+fn repeat_last(nodes: &mut Vec<Node>, min: usize, max: Option<usize>) -> Result<(), String> {
+    let star = (min, max) == (0, None);
+    match nodes.pop() {
+        None => Err("nothing to repeat before \\{".to_string()),
+        Some(Node::Repeat {
+            min: 0,
+            max: None,
+            node,
+        }) if star => {
+            nodes.push(Node::Repeat { node, min, max });
+            Ok(())
         }
-        for &max in offsets.iter().rev() {
-            if let Some((len, caps)) =
-                self.match_here(elements, &text[max..], pos + max, caps, full_text)
-            {
-                return Some((max + len, caps));
-            }
+        Some(Node::Repeat { .. }) => Err("a repeat cannot follow a repeat".to_string()),
+        Some(node) => {
+            nodes.push(Node::Repeat {
+                node: Box::new(node),
+                min,
+                max,
+            });
+            Ok(())
         }
-        None
     }
 }
 
-/// Parse one atom starting at position `i` in the pattern.
-/// Returns the atom and the index just past it.
-fn parse_atom(pattern: &[u8], i: usize) -> Result<(Atom, usize), String> {
-    Ok(match pattern[i] {
-        b'.' => (Atom::Dot, i + 1),
-        b'[' => parse_bracket(pattern, i)?,
-        _ => parse_literal(pattern, i),
-    })
-}
-
-/// Take the whole character at position `i` as a literal.
-fn parse_literal(pattern: &[u8], i: usize) -> (Atom, usize) {
-    let next = i + char_width(&pattern[i..]);
-    (Atom::Literal(pattern[i..next].to_vec()), next)
+/// Parse the `\{n\}`, `\{n,\}` or `\{n,m\}` at position `start`. Returns
+/// the least and greatest count and the index just past it.
+fn parse_interval(pattern: &[u8], start: usize) -> Result<(usize, Option<usize>, usize), String> {
+    let inside = &pattern[start + 2..];
+    let len = inside
+        .windows(2)
+        .position(|w| w == b"\\}")
+        .ok_or("unmatched \\{")?;
+    let counts = String::from_utf8_lossy(&inside[..len]);
+    let invalid = || format!("invalid repeat count: \\{{{counts}\\}}");
+    let parse_count = |digits: &str| {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        match digits.parse() {
+            Ok(n) if n <= MAX_REPEAT => Ok(n),
+            _ => Err(format!("repeat count over {MAX_REPEAT}: {digits}")),
+        }
+    };
+    let (min, max) = match counts.split_once(',') {
+        None => {
+            let n = parse_count(&counts)?;
+            (n, Some(n))
+        }
+        Some((min, "")) => (parse_count(min)?, None),
+        Some((min, max)) => (parse_count(min)?, Some(parse_count(max)?)),
+    };
+    if max.is_some_and(|max| min > max) {
+        return Err(invalid());
+    }
+    Ok((min, max, start + 2 + len + 2))
 }
 
 /// Parse a bracket expression starting at the `[` at position
@@ -584,6 +481,318 @@ fn is_graph(c: char) -> bool {
     !c.is_control() && !c.is_whitespace()
 }
 
+// ── Compiler ─────────────────────────────────────────────────
+
+/// Append the steps that match `nodes` in order.
+fn emit_all(nodes: &[Node], program: &mut Vec<Step>) -> Result<(), String> {
+    nodes.iter().try_for_each(|node| emit(node, program))
+}
+
+fn emit(node: &Node, program: &mut Vec<Step>) -> Result<(), String> {
+    if program.len() > MAX_PROGRAM {
+        return Err("pattern too large".to_string());
+    }
+    match node {
+        Node::Atom(atom) => program.push(Step::Atom(atom.clone())),
+        Node::LineEnd => program.push(Step::LineEnd),
+        Node::BackRef(n) => program.push(Step::BackRef(*n)),
+        // Only \1-\9 are addressable. A later group still delimits, it
+        // just isn't recorded.
+        Node::Group { n, nodes, .. } if *n > NGROUPS => emit_all(nodes, program)?,
+        Node::Group {
+            n,
+            last_inside,
+            nodes,
+        } => {
+            program.push(Step::GroupStart {
+                n: *n,
+                last_inside: (*last_inside).min(NGROUPS),
+            });
+            emit_all(nodes, program)?;
+            program.push(Step::GroupEnd(*n));
+        }
+        Node::Repeat { node, min, max } => {
+            for _ in 0..*min {
+                emit(node, program)?;
+            }
+            let mut splits = Vec::new();
+            for done in *min..max.unwrap_or(*min + 2) {
+                splits.push(program.len());
+                program.push(Step::Jump(0));
+                emit(node, program)?;
+                if done > 0 {
+                    forbid_empty(node, program);
+                }
+            }
+            if let (None, Some(&last)) = (max, splits.last()) {
+                program.push(Step::Jump(last));
+            }
+            let end = program.len();
+            for split in splits {
+                program[split] = Step::Split {
+                    first: split + 1,
+                    second: end,
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject the repetition just emitted if it is empty. POSIX lets a
+/// repeat match nothing only when nothing is all it matches; otherwise the
+/// empty string would replace what its group captured last.
+fn forbid_empty(node: &Node, program: &mut Vec<Step>) {
+    if let Node::Group {
+        n: n @ 1..=NGROUPS, ..
+    } = node
+    {
+        program.push(Step::NotEmpty(*n));
+    }
+}
+
+fn collect_references(nodes: &[Node], referenced: &mut Vec<usize>) {
+    for node in nodes {
+        match node {
+            Node::BackRef(n) => referenced.push(*n),
+            Node::Group { nodes, .. } => collect_references(nodes, referenced),
+            Node::Repeat { node, .. } => {
+                collect_references(std::slice::from_ref(node), referenced);
+            }
+            Node::Atom(_) | Node::LineEnd => {}
+        }
+    }
+}
+
+impl Regex {
+    /// Compile a BRE pattern from raw bytes, or say what is wrong with it.
+    pub fn compile(pattern: &[u8]) -> Result<Regex, String> {
+        // ^ only anchors at the very start of the pattern.
+        let (anchored, rest) = match pattern {
+            [b'^', rest @ ..] => (true, rest),
+            _ => (false, pattern),
+        };
+        let nodes = parse(rest)?;
+        let mut program = Vec::new();
+        emit_all(&nodes, &mut program)?;
+        program.push(Step::Matched);
+        let mut referenced = Vec::new();
+        collect_references(&nodes, &mut referenced);
+        Ok(Regex {
+            program,
+            anchored,
+            referenced,
+            tried: RefCell::default(),
+        })
+    }
+
+    // ── Matcher ──────────────────────────────────────────────
+
+    /// Search for this pattern anywhere in `text`. Returns the
+    /// position of the first match, or None.
+    pub fn find(&self, text: &[u8]) -> Result<Option<Match>, String> {
+        self.find_at(text, 0)
+    }
+
+    /// Find the leftmost match in `text` that starts at or after
+    /// `start`, which must be a character boundary, and the longest one
+    /// that starts there. The whole line is the context, so `^` matches
+    /// only at offset 0 and offsets in the result are offsets into `text`.
+    pub fn find_at(&self, text: &[u8], start: usize) -> Result<Option<Match>, String> {
+        if self.anchored && start > 0 {
+            return Ok(None);
+        }
+        let mut tried = self.tried.borrow_mut();
+        let mut states = if self.referenced.is_empty() {
+            tried.clear();
+            Tried::Places(&mut tried, self.program.len())
+        } else {
+            Tried::WithCaptures {
+                states: HashSet::new(),
+                choices: 0,
+                referenced: &self.referenced,
+            }
+        };
+
+        let mut offset = start;
+        loop {
+            // A place that led nowhere from an earlier offset leads
+            // nowhere from this one, so only captures need a fresh start.
+            if let Tried::WithCaptures { states, .. } = &mut states {
+                states.clear();
+            }
+            let found = self.match_at(text, offset, &mut states)?;
+            if found.is_some() || self.anchored || offset >= text.len() {
+                return Ok(found);
+            }
+            offset += char_width(&text[offset..]);
+        }
+    }
+
+    /// The longest match that starts at `start`. Paths are tried in order
+    /// of preference, each repeat taking as much as it can, so the first
+    /// path to reach the longest end has the captures POSIX asks for.
+    fn match_at(
+        &self,
+        text: &[u8],
+        start: usize,
+        tried: &mut Tried,
+    ) -> Result<Option<Match>, String> {
+        let mut longest: Option<Match> = None;
+        let mut captures = Captures::default();
+        let mut saved = Vec::new();
+        let mut pending = vec![Pending::Try { step: 0, at: start }];
+
+        while let Some(next) = pending.pop() {
+            let (mut step, mut at) = match next {
+                Pending::Try { step, at } => (step, at),
+                Pending::RestoreCaptures => {
+                    captures = saved.pop().unwrap_or_default();
+                    continue;
+                }
+            };
+            loop {
+                step = match &self.program[step] {
+                    Step::Atom(atom) => match atom_width(atom, &text[at..]) {
+                        Some(width) => {
+                            at += width;
+                            step + 1
+                        }
+                        None => break,
+                    },
+                    Step::LineEnd if at == text.len() => step + 1,
+                    Step::LineEnd => break,
+                    Step::BackRef(n) => match captures.ranges[n - 1] {
+                        Some((from, to)) if text[at..].starts_with(&text[from..to]) => {
+                            at += to - from;
+                            step + 1
+                        }
+                        _ => break,
+                    },
+                    Step::GroupStart { n, last_inside } => {
+                        pending.push(Pending::RestoreCaptures);
+                        saved.push(captures);
+                        captures.starts[n - 1] = at;
+                        // What the groups inside captured last time round
+                        // is not part of this repetition.
+                        captures.ranges[*n..*last_inside].fill(None);
+                        step + 1
+                    }
+                    Step::GroupEnd(n) => {
+                        pending.push(Pending::RestoreCaptures);
+                        saved.push(captures);
+                        captures.ranges[n - 1] = Some((captures.starts[n - 1], at));
+                        step + 1
+                    }
+                    Step::NotEmpty(n) => match captures.ranges[n - 1] {
+                        Some((from, to)) if from < to => step + 1,
+                        _ => break,
+                    },
+                    Step::Split { first, second } => {
+                        if !tried.is_new(step, at, &captures)? {
+                            break;
+                        }
+                        pending.push(Pending::Try { step: *second, at });
+                        *first
+                    }
+                    Step::Jump(target) => *target,
+                    Step::Matched => {
+                        if longest.as_ref().is_none_or(|m| at > m.end) {
+                            longest = Some(Match {
+                                start,
+                                end: at,
+                                captures,
+                            });
+                        }
+                        if at == text.len() {
+                            return Ok(longest);
+                        }
+                        break;
+                    }
+                };
+            }
+        }
+        Ok(longest)
+    }
+}
+
+/// What the matcher has left to do, most recent first.
+enum Pending {
+    Try {
+        step: usize,
+        at: usize,
+    },
+    /// Go back to the captures saved last.
+    RestoreCaptures,
+}
+
+/// The states in which a search has had a choice.
+enum Tried<'a> {
+    /// Places in the program and the text, for a program of this length.
+    Places(&'a mut BitSet, usize),
+    WithCaptures {
+        states: HashSet<(usize, usize, Captures)>,
+        choices: usize,
+        referenced: &'a [usize],
+    },
+}
+
+impl Tried<'_> {
+    /// Record a state and return whether it had not been tried, or fail
+    /// if there are too many.
+    fn is_new(&mut self, step: usize, at: usize, captures: &Captures) -> Result<bool, String> {
+        match self {
+            Tried::Places(places, steps) => Ok(places.insert(at * *steps + step)),
+            Tried::WithCaptures {
+                states,
+                choices,
+                referenced,
+            } => {
+                *choices += 1;
+                if *choices > MAX_CHOICES || states.len() > MAX_STATES {
+                    return Err("pattern too complex for this line".to_string());
+                }
+                let mut relevant = Captures::default();
+                for &n in *referenced {
+                    relevant.starts[n - 1] = captures.starts[n - 1];
+                    relevant.ranges[n - 1] = captures.ranges[n - 1];
+                }
+                Ok(states.insert((step, at, relevant)))
+            }
+        }
+    }
+}
+
+/// A set of small numbers that costs what was put in it to clear, not
+/// its size: `s/x/y/g` searches a long line many times.
+#[derive(Debug, Default)]
+struct BitSet {
+    words: Vec<u64>,
+    used: Vec<usize>,
+}
+
+impl BitSet {
+    /// Add `n` and return whether it was absent.
+    fn insert(&mut self, n: usize) -> bool {
+        let (word, bit) = (n / 64, 1 << (n % 64));
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        if self.words[word] == 0 {
+            self.used.push(word);
+        }
+        let absent = self.words[word] & bit == 0;
+        self.words[word] |= bit;
+        absent
+    }
+
+    fn clear(&mut self) {
+        for word in self.used.drain(..) {
+            self.words[word] = 0;
+        }
+    }
+}
+
 /// Does `atom` match at the front of `text`? Returns the number of
 /// bytes consumed on a match, or `None`.
 fn atom_width(atom: &Atom, text: &[u8]) -> Option<usize> {
@@ -680,7 +889,7 @@ mod tests {
 
     // Helper: compile and check for any match.
     fn has_match(pattern: &[u8], text: &[u8]) -> bool {
-        compile(pattern).find(text).is_some()
+        compile(pattern).find(text).unwrap().is_some()
     }
 
     // ── Step 1 tests ─────────────────────────────────────────
@@ -731,10 +940,10 @@ mod tests {
 
     #[test]
     fn star_repeats_a_whole_multi_byte_character() {
-        let m = compile("é*".as_bytes()).find("ééa".as_bytes());
+        let m = compile("é*".as_bytes()).find("ééa".as_bytes()).unwrap();
         assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 4)));
         // è shares its first byte with é.
-        let m = compile("é*".as_bytes()).find("è".as_bytes());
+        let m = compile("é*".as_bytes()).find("è".as_bytes()).unwrap();
         assert_eq!(m.map(|m| (m.start, m.end)), Some((0, 0)));
         assert!(has_match("^xé*y$".as_bytes(), b"xy"));
     }
@@ -747,7 +956,7 @@ mod tests {
         // character, so it needs "." to consume all of é's two
         // bytes as a single unit, not just the first.
         assert!(has_match(b"caf.", b"caf\xc3\xa9")); // café
-        let m = compile(b"caf.").find(b"caf\xc3\xa9").unwrap();
+        let m = compile(b"caf.").find(b"caf\xc3\xa9").unwrap().unwrap();
         assert_eq!(m.end - m.start, 5); // 3 ASCII bytes + 2-byte é
     }
 
@@ -770,7 +979,7 @@ mod tests {
         let text = "café".as_bytes();
         let mut pos = 0;
         let mut count = 0;
-        while let Some(m) = re.find(&text[pos..]) {
+        while let Some(m) = re.find(&text[pos..]).unwrap() {
             count += 1;
             pos += m.end.max(1);
         }
@@ -802,7 +1011,7 @@ mod tests {
         // character boundary, not step through its bytes one at a
         // time on the way there.
         let text = "\u{20ac}zzy"; // "€zzy"
-        let m = compile(b"..y").find(text.as_bytes()).unwrap();
+        let m = compile(b"..y").find(text.as_bytes()).unwrap().unwrap();
         assert_eq!((m.start, m.end), (3, 6)); // "zzy", after the 3-byte €
     }
 
@@ -917,9 +1126,13 @@ mod tests {
             for (chars, expected) in [(members, true), (others, false)] {
                 for c in chars.chars() {
                     let text = c.to_string();
-                    assert_eq!(re.find(text.as_bytes()).is_some(), expected, "{name} {c:?}");
                     assert_eq!(
-                        not.find(text.as_bytes()).is_some(),
+                        re.find(text.as_bytes()).unwrap().is_some(),
+                        expected,
+                        "{name} {c:?}"
+                    );
+                    assert_eq!(
+                        not.find(text.as_bytes()).unwrap().is_some(),
                         !expected,
                         "^{name} {c:?}"
                     );
@@ -930,7 +1143,10 @@ mod tests {
 
     #[test]
     fn a_named_class_can_share_brackets() {
-        let m = compile(b"[_[:digit:]x-z-]*").find(b"_1y-9a").unwrap();
+        let m = compile(b"[_[:digit:]x-z-]*")
+            .find(b"_1y-9a")
+            .unwrap()
+            .unwrap();
         assert_eq!((m.start, m.end), (0, 5));
         // Outside a second pair of brackets, [:digit:] is a set of characters.
         assert!(has_match(b"^[:digit:]*$", b"dig:it"));
@@ -953,6 +1169,108 @@ mod tests {
             "unknown character class: [:word:]"
         );
         assert_eq!(Regex::compile(b"[[:alpha]").unwrap_err(), "unmatched [:");
+    }
+
+    #[test]
+    fn a_group_or_backreference_can_repeat() {
+        for (pattern, text, end, group) in [
+            ("\\(ab\\)*", "ababa", 4, Some((2, 4))),
+            ("x\\(ab\\)*y", "xy", 2, None),
+            ("\\(a*b\\)*", "aabbab", 6, Some((4, 6))),
+            ("\\(a\\)\\1*b", "aaab", 4, Some((0, 1))),
+            ("\\(a\\(b\\)*\\)*", "aba", 3, Some((2, 3))),
+        ] {
+            let m = compile(pattern.as_bytes())
+                .find(text.as_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!((m.start, m.end, m.group(1)), (0, end, group), "{pattern}");
+        }
+        // A repetition can be empty only if it is the first.
+        let m = compile(b"\\(c*\\)\\{1,2\\}").find(b"ccb").unwrap().unwrap();
+        assert_eq!(m.group(1), Some((0, 2)));
+        let m = compile(b"\\(c*\\)*\\1").find(b"ccb").unwrap().unwrap();
+        assert_eq!((m.end, m.group(1)), (2, Some((0, 1))));
+        assert!(has_match(b"^\\(c*\\)*\\1$", b""));
+        // The second time round, the inner group took no part.
+        let m = compile(b"\\(a\\(b\\)*\\)*").find(b"aba").unwrap().unwrap();
+        assert_eq!(m.group(2), None);
+    }
+
+    #[test]
+    fn intervals_bound_a_repeat() {
+        for (pattern, text, expected) in [
+            ("a\\{2\\}", "aaaa", Some(2)),
+            ("a\\{2,\\}", "aaaa", Some(4)),
+            ("a\\{1,3\\}", "aaaa", Some(3)),
+            ("a\\{0\\}b", "b", Some(1)),
+            ("^a\\{0,1\\}b", "aab", None),
+            ("^a\\{3\\}", "aa", None),
+            ("^\\(ab\\)\\{2\\}", "ababab", Some(4)),
+            ("^\\(a\\)\\1\\{2\\}$", "aaa", Some(3)),
+            ("^[[:digit:]]\\{3\\}-é\\{2\\}", "123-éé", Some(8)),
+        ] {
+            let m = compile(pattern.as_bytes()).find(text.as_bytes()).unwrap();
+            assert_eq!(m.map(|m| m.end), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_longest_match_wins_over_the_greediest_start() {
+        let m = compile(b"a*\\(ab\\)*").find(b"aab").unwrap().unwrap();
+        assert_eq!((m.end, m.group(1)), (3, Some((1, 3))));
+        let m = compile(b"a\\{0,1\\}\\(ab\\)\\{0,1\\}")
+            .find(b"ab")
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.end, 2);
+    }
+
+    #[test]
+    fn a_star_with_nothing_before_it_is_literal() {
+        assert!(has_match(b"^*a$", b"*a"));
+        assert!(has_match(b"^\\(*a\\)$", b"*a"));
+        assert!(has_match(b"^a**$", b"aaa"));
+    }
+
+    #[test]
+    fn a_bad_repeat_says_what_is_wrong() {
+        for (pattern, reason) in [
+            ("a\\{2", "unmatched \\{"),
+            ("a\\{3,1\\}", "invalid repeat count: \\{3,1\\}"),
+            ("a\\{x\\}", "invalid repeat count: \\{x\\}"),
+            ("a\\{\\}", "invalid repeat count: \\{\\}"),
+            ("a\\{256\\}", "repeat count over 255: 256"),
+            ("\\{2\\}", "nothing to repeat before \\{"),
+            ("a*\\{2\\}", "a repeat cannot follow a repeat"),
+            (
+                "\\(\\(a\\{255\\}\\)\\{255\\}\\)\\{255\\}",
+                "pattern too large",
+            ),
+        ] {
+            assert_eq!(
+                Regex::compile(pattern.as_bytes()).unwrap_err(),
+                reason,
+                "{pattern}"
+            );
+        }
+        assert!(Regex::compile("\\(".repeat(10_000).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn nested_repeats_finish() {
+        let text = "a".repeat(5_000);
+        for pattern in ["\\(a*\\)*b", "\\(\\(a*\\)*\\)*b", "\\(a*a*\\)\\{2,\\}b"] {
+            assert!(!has_match(pattern.as_bytes(), text.as_bytes()), "{pattern}");
+        }
+        assert!(has_match(b"^\\(a*\\)*$", text.as_bytes()));
+    }
+
+    #[test]
+    fn a_backreference_that_explodes_is_an_error() {
+        let re = compile(b"\\(a*\\)\\(a*\\)\\(a*\\)\\(a*\\)\\1\\2\\3\\4b");
+        let text = "a".repeat(200);
+        assert!(re.find(text.as_bytes()).is_err());
     }
 
     #[test]
@@ -1041,7 +1359,7 @@ mod tests {
         // [^x] on café's é must reject by skipping the *whole*
         // 2-byte character, not the "not x" single byte \xc3 with
         // \xa9 left dangling for the next atom to trip over.
-        let m = compile(b"[^x]").find("é".as_bytes()).unwrap();
+        let m = compile(b"[^x]").find("é".as_bytes()).unwrap().unwrap();
         assert_eq!((m.start, m.end), (0, 2));
     }
 
@@ -1078,35 +1396,35 @@ mod tests {
 
     #[test]
     fn position_at_start() {
-        let m = compile(b"abc").find(b"abcdef").unwrap();
+        let m = compile(b"abc").find(b"abcdef").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
 
     #[test]
     fn position_in_middle() {
-        let m = compile(b"abc").find(b"xabcy").unwrap();
+        let m = compile(b"abc").find(b"xabcy").unwrap().unwrap();
         assert_eq!(m.start, 1);
         assert_eq!(m.end, 4);
     }
 
     #[test]
     fn position_dot_star() {
-        let m = compile(b".*").find(b"hello").unwrap();
+        let m = compile(b".*").find(b"hello").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 5);
     }
 
     #[test]
     fn position_anchored_dot_star() {
-        let m = compile(b"^.*$").find(b"hello").unwrap();
+        let m = compile(b"^.*$").find(b"hello").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 5);
     }
 
     #[test]
     fn position_digits() {
-        let m = compile(b"[0-9][0-9]*").find(b"abc123def").unwrap();
+        let m = compile(b"[0-9][0-9]*").find(b"abc123def").unwrap().unwrap();
         assert_eq!(m.start, 3);
         assert_eq!(m.end, 6);
     }
@@ -1115,7 +1433,7 @@ mod tests {
 
     #[test]
     fn star_is_greedy_unanchored() {
-        let m = compile(b"a*").find(b"aaa").unwrap();
+        let m = compile(b"a*").find(b"aaa").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
@@ -1123,14 +1441,14 @@ mod tests {
     #[test]
     fn star_backs_off_for_trailing_atom() {
         // .* must back off so the trailing 'c' can match
-        let m = compile(b".*c").find(b"abcabc").unwrap();
+        let m = compile(b".*c").find(b"abcabc").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 6);
     }
 
     #[test]
     fn star_greedy_with_class() {
-        let m = compile(b"[0-9]*").find(b"123abc").unwrap();
+        let m = compile(b"[0-9]*").find(b"123abc").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
     }
@@ -1138,26 +1456,26 @@ mod tests {
     #[test]
     fn star_followed_by_literal_backs_off() {
         // a*ab needs star to give up one 'a' so the literal 'a' can match
-        let m = compile(b"a*ab").find(b"aaab").unwrap();
+        let m = compile(b"a*ab").find(b"aaab").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 4);
     }
 
     #[test]
     fn position_no_match() {
-        assert!(compile(b"xyz").find(b"hello").is_none());
+        assert!(compile(b"xyz").find(b"hello").unwrap().is_none());
     }
 
     #[test]
     fn position_empty_match() {
-        let m = compile(b"").find(b"hello").unwrap();
+        let m = compile(b"").find(b"hello").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 0);
     }
 
     #[test]
     fn position_dollar() {
-        let m = compile(b"abc$").find(b"xabc").unwrap();
+        let m = compile(b"abc$").find(b"xabc").unwrap().unwrap();
         assert_eq!(m.start, 1);
         assert_eq!(m.end, 4);
     }
@@ -1166,7 +1484,7 @@ mod tests {
 
     #[test]
     fn group_simple() {
-        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap().unwrap();
         assert_eq!(m.start, 0);
         assert_eq!(m.end, 3);
         assert_eq!(m.group(1), Some((0, 3)));
@@ -1174,56 +1492,65 @@ mod tests {
 
     #[test]
     fn group_in_context() {
-        let m = compile(b"^x\\(abc\\)y$").find(b"xabcy").unwrap();
+        let m = compile(b"^x\\(abc\\)y$").find(b"xabcy").unwrap().unwrap();
         assert_eq!(m.group(1), Some((1, 4)));
     }
 
     #[test]
     fn group_two_groups() {
-        let m = compile(b"^\\(ab\\)\\(cd\\)$").find(b"abcd").unwrap();
+        let m = compile(b"^\\(ab\\)\\(cd\\)$")
+            .find(b"abcd")
+            .unwrap()
+            .unwrap();
         assert_eq!(m.group(1), Some((0, 2)));
         assert_eq!(m.group(2), Some((2, 4)));
     }
 
     #[test]
     fn group_nested() {
-        let m = compile(b"^\\(\\(ab\\)cd\\)$").find(b"abcd").unwrap();
+        let m = compile(b"^\\(\\(ab\\)cd\\)$")
+            .find(b"abcd")
+            .unwrap()
+            .unwrap();
         assert_eq!(m.group(1), Some((0, 4)));
         assert_eq!(m.group(2), Some((0, 2)));
     }
 
     #[test]
     fn group_with_dot() {
-        let m = compile(b"^\\(.\\)$").find(b"x").unwrap();
+        let m = compile(b"^\\(.\\)$").find(b"x").unwrap().unwrap();
         assert_eq!(m.group(1), Some((0, 1)));
     }
 
     #[test]
     fn group_with_class() {
-        let m = compile(b"^\\([a-z][a-z]*\\)$").find(b"hello").unwrap();
+        let m = compile(b"^\\([a-z][a-z]*\\)$")
+            .find(b"hello")
+            .unwrap()
+            .unwrap();
         assert_eq!(m.group(1), Some((0, 5)));
     }
 
     #[test]
     fn group_no_match_returns_none() {
-        assert!(compile(b"\\(abc\\)").find(b"xyz").is_none());
+        assert!(compile(b"\\(abc\\)").find(b"xyz").unwrap().is_none());
     }
 
     #[test]
     fn group_uncaptured_returns_none() {
-        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap().unwrap();
         assert_eq!(m.group(2), None);
     }
 
     #[test]
     fn group_zero_returns_none() {
-        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap().unwrap();
         assert_eq!(m.group(0), None);
     }
 
     #[test]
     fn group_ten_returns_none() {
-        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap();
+        let m = compile(b"^\\(abc\\)$").find(b"abc").unwrap().unwrap();
         assert_eq!(m.group(10), None);
     }
 
@@ -1269,7 +1596,10 @@ mod tests {
     #[test]
     fn backref_two_groups() {
         // \(a\)\(b\)\2\1 matches "abba"
-        let m = compile(b"^\\(a\\)\\(b\\)\\2\\1$").find(b"abba").unwrap();
+        let m = compile(b"^\\(a\\)\\(b\\)\\2\\1$")
+            .find(b"abba")
+            .unwrap()
+            .unwrap();
         assert_eq!(m.group(1), Some((0, 1)));
         assert_eq!(m.group(2), Some((1, 2)));
     }
@@ -1302,35 +1632,35 @@ mod tests {
     #[test]
     fn replace_literal() {
         let text = b"hello world";
-        let m = compile(b"world").find(text).unwrap();
+        let m = compile(b"world").find(text).unwrap().unwrap();
         assert_eq!(expand_replacement(b"earth", &m, text), b"earth");
     }
 
     #[test]
     fn replace_ampersand_whole_match() {
         let text = b"hello world";
-        let m = compile(b"world").find(text).unwrap();
+        let m = compile(b"world").find(text).unwrap().unwrap();
         assert_eq!(expand_replacement(b"[&]", &m, text), b"[world]");
     }
 
     #[test]
     fn replace_escaped_ampersand() {
         let text = b"hello";
-        let m = compile(b"hello").find(text).unwrap();
+        let m = compile(b"hello").find(text).unwrap().unwrap();
         assert_eq!(expand_replacement(b"\\&", &m, text), b"&");
     }
 
     #[test]
     fn replace_backref_group() {
         let text = b"abcd";
-        let m = compile(b"^\\(ab\\)\\(cd\\)$").find(text).unwrap();
+        let m = compile(b"^\\(ab\\)\\(cd\\)$").find(text).unwrap().unwrap();
         assert_eq!(expand_replacement(b"\\2-\\1", &m, text), b"cd-ab");
     }
 
     #[test]
     fn replace_backref_uncaptured_vanishes() {
         let text = b"abc";
-        let m = compile(b"^\\(abc\\)$").find(text).unwrap();
+        let m = compile(b"^\\(abc\\)$").find(text).unwrap().unwrap();
         // \2 was never captured, so it expands to nothing
         assert_eq!(expand_replacement(b"\\1-\\2", &m, text), b"abc-");
     }
@@ -1338,14 +1668,14 @@ mod tests {
     #[test]
     fn replace_escaped_backslash() {
         let text = b"hello";
-        let m = compile(b"hello").find(text).unwrap();
+        let m = compile(b"hello").find(text).unwrap().unwrap();
         assert_eq!(expand_replacement(b"a\\\\b", &m, text), b"a\\b");
     }
 
     #[test]
     fn replace_ampersand_with_groups() {
         let text = b"xabcy";
-        let m = compile(b"x\\(abc\\)y").find(text).unwrap();
+        let m = compile(b"x\\(abc\\)y").find(text).unwrap().unwrap();
         // & is the whole match "xabcy", \1 is just "abc"
         assert_eq!(expand_replacement(b"&-\\1", &m, text), b"xabcy-abc");
     }
@@ -1394,7 +1724,7 @@ mod tests {
     #[test]
     fn replace_octal_escape_inserts_byte() {
         let text = b"foo bar";
-        let m = compile(b" ").find(text).unwrap();
+        let m = compile(b" ").find(text).unwrap().unwrap();
         // \037 = 0x1F (US)
         assert_eq!(expand_replacement(b"\\037", &m, text), b"\x1f");
     }
@@ -1402,7 +1732,7 @@ mod tests {
     #[test]
     fn replace_octal_among_other_specials() {
         let text = b"foo bar";
-        let m = compile(b"foo \\(bar\\)").find(text).unwrap();
+        let m = compile(b"foo \\(bar\\)").find(text).unwrap().unwrap();
         // & captures "foo bar"; \037 inserts US; \1 inserts "bar"
         assert_eq!(
             expand_replacement(b"&\\037\\1", &m, text),
@@ -1418,7 +1748,10 @@ mod tests {
         // part in the match rather than panicking on Caps' ninth slot.
         let text = b"abcdefghij";
         let pat = b"\\(a\\)\\(b\\)\\(c\\)\\(d\\)\\(e\\)\\(f\\)\\(g\\)\\(h\\)\\(i\\)\\(j\\)";
-        let m = compile(pat).find(text).expect("pattern should match");
+        let m = compile(pat)
+            .find(text)
+            .unwrap()
+            .expect("pattern should match");
         assert_eq!((m.start, m.end), (0, 10));
         assert_eq!(m.group(9), Some((8, 9)));
         assert_eq!(m.group(10), None);
@@ -1428,6 +1761,6 @@ mod tests {
     fn many_groups_do_not_panic() {
         let text = b"aaaaaaaaaaaaaaa";
         let pat = b"\\(a\\)".repeat(15);
-        assert!(compile(&pat).find(text).is_some());
+        assert!(compile(&pat).find(text).unwrap().is_some());
     }
 }

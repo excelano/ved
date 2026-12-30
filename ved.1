@@ -177,9 +177,13 @@ are not implemented.
 Mark addresses are not supported, and neither is
 .B ;
 as the separator between two addresses.
-The basic regular expression engine does not implement interval
-expressions such as
-.BR \e{2\e} .
+Basic regular expressions are supported in full, but a pattern with
+backreferences that would take too long to match is an error.
+The GNU extensions
+.B \e<
+and
+.B \e>
+are not supported.
 .IP \(bu 2
 Moving lines to after the last line of their own range, as in
 .BR 2m2 ,
