@@ -569,6 +569,8 @@ fn run_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action
 
     let (pattern, rest) = match bre::scan_pattern(after_delim, delim) {
         Some(r) => r,
+        // Without the closing delimiter, the command is `p`.
+        None if !after_delim.contains(&b'\n') => (after_delim.to_vec(), &[][..]),
         None => return Action::Error("unterminated pattern".to_string()),
     };
 
@@ -2370,13 +2372,6 @@ mod tests {
             dispatch(cmd, &mut buf);
             assert_eq!(lines_of(&buf), [expected], "{cmd}");
         }
-    }
-
-    #[test]
-    fn global_unterminated_pattern_errors() {
-        let mut buf = buf_with(&["x"]);
-        let act = dispatch("g/unterminated", &mut buf);
-        assert!(matches!(act, Action::Error(_)));
     }
 
     // ── help command ──────────────────────────────────────────

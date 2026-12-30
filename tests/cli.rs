@@ -369,3 +369,11 @@ fn input_that_ends_with_no_text_sets_the_current_line() {
         assert_eq!(r.stdout, format!("{current}\n"), "{script}");
     }
 }
+
+#[test]
+fn g_and_v_without_a_closing_delimiter_print_the_lines() {
+    for (command, printed) in [("g/a", "a\nab\n"), ("v/a", "b\n"), ("g/a$", "a\n")] {
+        let r = run(&["-s"], "a\nb\nab\n", &format!("{command}\nQ\n"));
+        assert_eq!((r.stdout.as_str(), r.status), (printed, 0), "{command}");
+    }
+}
