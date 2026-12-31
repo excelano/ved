@@ -757,3 +757,36 @@ fn a_mark_does_not_survive_another_file() {
     let r = run(&["-s"], "one\n", "1ka\ne\n'ap\n");
     assert_eq!(r.stdout, "? no line is marked a\n");
 }
+
+#[test]
+fn f_shows_and_changes_the_filename() {
+    let r = run(
+        &["-s"],
+        "one\n",
+        "f\nf new name.txt\nf\nw\nr\n,p\nf f.txt\n1d\nw\nq\n",
+    );
+    assert_eq!(
+        r.stdout,
+        "f.txt\nnew name.txt\nnew name.txt\none\none\nf.txt\n"
+    );
+    assert_eq!(r.status, 0);
+    assert_eq!(r.file, "one\n");
+}
+
+#[test]
+fn f_refuses_what_is_not_a_filename() {
+    let r = run(&["-s"], "one\n", "1f\nfx\nf !ls\nf\n");
+    assert_eq!(
+        r.stdout,
+        "? f takes no address\n? unknown command: fx\n\
+         ? f needs a filename, not a shell command\nf.txt\n"
+    );
+}
+
+#[test]
+fn f_without_a_filename_is_an_error() {
+    let dir = temp_dir();
+    let out = ved_in(&dir, &["-s"], "f\nf a\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(out.stdout, b"? no current filename\na\n");
+}

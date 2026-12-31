@@ -97,7 +97,7 @@ Delete or join lines, or move or copy lines after a destination address.
 Print the current line once the command is done, as in
 .BR 2dp .
 Any command except
-.BR e ", " E ", " q ", " Q ", " r ", " w " and " !
+.BR e ", " E ", " f ", " q ", " Q ", " r ", " w " and " !
 can take one or more of these letters.
 The long names cannot.
 .TP
@@ -151,6 +151,12 @@ or read a file into the buffer using
 warns before discarding unsaved changes;
 .B E
 discards them immediately.
+.TP
+.BI "f " [name]
+Print the remembered filename, or change it to
+.I name
+and print that.
+The file does not have to exist.
 .TP
 .BR q ", " Q
 Quit.
@@ -225,9 +231,7 @@ and
 .B quit
 are extensions.
 .IP \(bu 2
-The POSIX commands for showing or changing the remembered filename
-.RB ( f ),
-toggling the prompt
+The POSIX commands for toggling the prompt
 .RB ( P ),
 and interactive global editing
 .RB ( G " and " V )

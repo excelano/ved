@@ -531,6 +531,7 @@ fn run_addressed(
     match first {
         'e' if buf.is_modified() => Action::EditModified(args.to_string()),
         'e' | 'E' => run_edit(buf, args),
+        'f' => run_filename(buf, args),
         'r' => run_read(spec, buf, args),
         'g' => run_global(spec, buf, args, false, emit),
         'v' => run_global(spec, buf, args, true, emit),
@@ -563,7 +564,7 @@ fn without_addresses(command: &str) -> Option<&str> {
     let name = command.split_whitespace().next()?;
     matches!(
         name,
-        "e" | "edit" | "E" | "h" | "H" | "help" | "q" | "quit" | "Q" | "u" | "undo"
+        "e" | "edit" | "E" | "f" | "h" | "H" | "help" | "q" | "quit" | "Q" | "u" | "undo"
     )
     .then_some(name)
 }
@@ -602,7 +603,7 @@ fn print_current(buf: &Buffer, mode: PrintMode) -> Action {
 
 /// Split a stage-two command into its letter and its argument string.
 ///
-/// `e`, `r` and `w` take a filename, so the letter must be followed by
+/// `e`, `f`, `r` and `w` take a filename, so the letter must be followed by
 /// whitespace or the end of the line: `wfoo` is an error, as in ed, and
 /// cannot write to a file named `foo`. That rule is what makes the long
 /// forms `edit`, `read` and `write` unambiguous. `wq` is the one
@@ -618,7 +619,7 @@ fn split_command(rest: &str) -> Option<(char, &str)> {
     let mut chars = rest.chars();
     let first = chars.next()?;
     let args = chars.as_str();
-    let takes_filename = matches!(first, 'e' | 'E' | 'r' | 'w');
+    let takes_filename = matches!(first, 'e' | 'E' | 'f' | 'r' | 'w');
     let is_wq = first == 'w'
         && args
             .strip_prefix('q')
@@ -901,6 +902,7 @@ ved commands (addresses shown in brackets are optional):
   [$]r, read [file]     Read file in after the addressed line
   e, edit [file]        Replace the buffer with file (warns if buffer modified)
   E [file]              Replace the buffer with file, discarding changes
+  f [name]              Print the remembered filename, or change it to name
   q, quit               Quit (warns if buffer modified, repeat to force)
   Q                     Quit, discarding changes
   u, undo               Undo the last change; again, redo it
@@ -1289,6 +1291,21 @@ fn edit_shell_output(buf: &mut Buffer, input: &str) -> Action {
     }
     buf.replace_contents(fresh);
     confirm_shell(content.len().to_string(), status)
+}
+
+/// Print the remembered filename, after changing it if one is given.
+fn run_filename(buf: &mut Buffer, args: &str) -> Action {
+    let name = args.trim_start();
+    if name.starts_with('!') {
+        return Action::Error("f needs a filename, not a shell command".to_string());
+    }
+    if !name.is_empty() {
+        buf.set_filename(name.to_string());
+    }
+    match buf.filename() {
+        Some(name) => Action::Print(name.to_string()),
+        None => Action::Error("no current filename".to_string()),
+    }
 }
 
 /// Read: append the contents of a file after the addressed line.

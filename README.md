@@ -115,6 +115,7 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `e [file]` | `edit` | Edit: replace the buffer with a file's contents (warns on unsaved changes; repeat to force) |
 | `E [file]` | | Edit, discarding unsaved changes |
 | `[$]r [file]` | `read` | Read: append a file's contents after the addressed line |
+| `f [name]` | | Print the remembered filename, or change it to `name`, which need not exist |
 | `q` | `quit` | Quit (warns on unsaved changes; repeat to force) |
 | `Q` | | Quit unconditionally |
 | `u` | `undo` | Undo the last command that changed the buffer; a second `u` redoes it |
@@ -138,7 +139,7 @@ A backslash at the end of a line also puts a newline in the replacement of `s`, 
 
 `e`, `r` and `w` take a `!command` in place of a file: `r !date` reads what the command prints, and `w !sort` sends it the lines, which does not count as saving them. In a shell command `%` stands for the current filename and `\%` for a percent sign. Commands run with `sh`, or with `cmd` on Windows, and ved says so when one fails. A script can run them too, so read a ved script from someone else before you run it.
 
-Any command except `e`, `E`, `q`, `Q`, `r`, `w` and `!` can end in `p`, `n` or `l`, which prints the current line afterwards: `2dp` deletes line 2 and prints the line that took its place. The long names take no suffix.
+Any command except `e`, `E`, `f`, `q`, `Q`, `r`, `w` and `!` can end in `p`, `n` or `l`, which prints the current line afterwards: `2dp` deletes line 2 and prints the line that took its place. The long names take no suffix.
 
 ## Addresses
 
