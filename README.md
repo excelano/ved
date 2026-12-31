@@ -110,6 +110,8 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `[.,.]s` | | Repeat the last substitute (pattern, replacement, flags) |
 | `[1,$]g/re/cmds` | | Global: run commands on every line matching a regex |
 | `[1,$]v/re/cmds` | | Inverse global: run commands on lines NOT matching |
+| `[1,$]G/re/` | | Interactive global: print each line matching a regex and read a command to run there |
+| `[1,$]V/re/` | | The same for lines NOT matching |
 | `[1,$]w [file]` | `write` | Write the addressed lines to a file |
 | `[1,$]wq [file]` | | Write, then quit |
 | `e [file]` | `edit` | Edit: replace the buffer with a file's contents (warns on unsaved changes; repeat to force) |
@@ -134,7 +136,9 @@ a\
 checked by hand
 ```
 
-The list cannot include `g`, `v`, `u` or a command that quits or edits another file. ved checks the whole list before it changes anything.
+The list cannot include `g`, `G`, `v`, `V`, `u` or a command that quits or edits another file. ved checks the whole list before it changes anything.
+
+`G` and `V` ask for a different command on each line. An empty line skips it, and `&` repeats the last command given. A command that fails ends the `G`. `a`, `i`, `c` and the global commands cannot be used there.
 
 A backslash at the end of a line also puts a newline in the replacement of `s`, which splits the line.
 

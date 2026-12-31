@@ -798,3 +798,74 @@ fn p_turns_the_prompt_on_and_off() {
     let r = run(&["-s", "-p", "> "], "one\n", "p\nP\np\nP\n1P\nQ\n");
     assert_eq!(r.stdout, "> one\n> one\n> ? P takes no address\n> ");
 }
+
+const O_LINES: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+#[test]
+fn interactive_global_reads_a_command_for_each_line() {
+    let r = run(
+        &["-s"],
+        O_LINES,
+        "G/o/\ns/o/0/p\n\n&\n,p\nu\n,p\nV/o/\nd\n&\n,p\nQ\n",
+    );
+    assert_eq!(
+        r.stdout,
+        "one\n0ne\ntwo\nfour\nf0ur\n0ne\ntwo\nthree\nf0ur\nfive\n\
+         one\ntwo\nthree\nfour\nfive\nthree\nfive\none\ntwo\nfour\n"
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn interactive_global_skips_a_line_that_is_gone_and_takes_a_suffix() {
+    let r = run(&["-s"], O_LINES, "G/o/n\n2d\n.=\nG/zz/\n.=\nQ\n");
+    assert_eq!(r.stdout, "1\tone\n3\tfour\n3\n3\n");
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn an_error_ends_an_interactive_global() {
+    for (command, error) in [
+        ("a", "cannot use a inside G or V"),
+        ("1insert", "cannot use insert inside G or V"),
+        ("cp", "cannot use c inside G or V"),
+        ("g/x/p", "cannot use g inside G or V"),
+        ("1,2V/x/", "cannot use V inside G or V"),
+        ("&", "no previous command"),
+        ("9p", "invalid address"),
+        ("u", "nothing to undo"),
+    ] {
+        let r = run(&["-s"], O_LINES, &format!("G/o/\n{command}\n.=\nQ\n"));
+        assert_eq!(r.stdout, format!("one\n? {error}\n1\n"), "{command}");
+        assert_eq!(r.status, 1, "{command}");
+    }
+}
+
+#[test]
+fn a_substitute_that_matches_nothing_does_not_end_an_interactive_global() {
+    let r = run(&["-s"], O_LINES, "1,2G/o/\ns/zz/y/\n.=\nQ\n");
+    assert_eq!(r.stdout, "one\ntwo\n2\n");
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn an_interactive_global_can_be_left() {
+    let r = run(&["-s"], O_LINES, "G/o/\nq\n");
+    assert_eq!((r.stdout.as_str(), r.status), ("one\n", 0));
+    let r = run(&["-s"], O_LINES, "G/o/\nd\nq\nq\n");
+    assert_eq!(
+        (r.stdout.as_str(), r.status),
+        ("one\ntwo\n? warning: buffer modified\n", 1)
+    );
+    let r = run(&["-s"], O_LINES, "G/o/\n");
+    assert_eq!(
+        (r.stdout.as_str(), r.status),
+        ("one\n? unexpected end of input\n", 1)
+    );
+}
+
+#[test]
+fn an_interactive_global_shows_no_prompt_and_cannot_nest() {
+    let r = run(&["-s", "-p", "*"], O_LINES, "4,5G/o/\n\ng/o/G/x/\nQ\n");
+    assert_eq!(r.stdout, "*four\n*? cannot use G inside g or v\n*");
+}

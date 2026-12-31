@@ -100,10 +100,12 @@ fn print_usage() {
 /// at a time, dispatches them, and prints any output. Exits on EOF
 /// or on the q/quit command.
 ///
-/// The loop has two modes. In *command mode* each input line is
+/// The loop has three modes. In *command mode* each input line is
 /// parsed by `dispatch` and the resulting `Action` is applied. In
 /// *input mode* (entered by `a`) every input line goes verbatim
-/// into the buffer until the user types a single `.` on a line.
+/// into the buffer until the user types a single `.` on a line. In
+/// *interactive mode* (entered by `G` and `V`) it goes to each marked
+/// line in turn, prints it, and reads one command to run there.
 fn run_repl(options: &Options) -> ExitCode {
     let filename = options.filename.as_deref();
     let mut messages = Messages::new(options);
@@ -115,6 +117,7 @@ fn run_repl(options: &Options) -> ExitCode {
     let mut buffer = Buffer::new();
     // The text that `a`, `i` or `c` is reading, in input mode.
     let mut text_input: Option<TextInput> = None;
+    let mut interactive: Option<Interactive> = None;
     // ed's "unsaved changes" guard. The first `q` or `e` on a modified
     // buffer flips this on and prints a warning instead of acting. A
     // second `q` or `e` straight after it goes ahead; any other command
@@ -145,9 +148,20 @@ fn run_repl(options: &Options) -> ExitCode {
     }
 
     loop {
+        if let Some(global) = &interactive {
+            match buffer.take_mark() {
+                Some(n) => {
+                    buffer.set_current(n);
+                    messages.emit(&mut out, print_current(&buffer, global.print));
+                }
+                None => interactive = None,
+            }
+        }
+
         // ed shows the prompt only in command mode, never in input
         // mode — input mode is meant to feel like raw typing.
         if text_input.is_none()
+            && interactive.is_none()
             && messages.prompting
             && (write!(out, "{}", messages.prompt).is_err() || out.flush().is_err())
         {
@@ -156,6 +170,16 @@ fn run_repl(options: &Options) -> ExitCode {
 
         line.clear();
         match reader.read_line(&mut line) {
+            Ok(0) if interactive.is_some() => {
+                messages.emit(
+                    &mut out,
+                    Action::Error("unexpected end of input".to_string()),
+                );
+                had_error = true;
+                interactive = None;
+                buffer.clear_marks();
+                continue;
+            }
             Ok(0) => {
                 if let Some(input) = text_input.take() {
                     had_error |= messages.emit(&mut out, input.finish(&mut buffer));
@@ -211,12 +235,25 @@ fn run_repl(options: &Options) -> ExitCode {
                 Action::Error("unexpected end of input".to_string()),
             );
             had_error = true;
+            interactive = None;
+            buffer.clear_marks();
             continue;
         }
 
-        let action = match dispatch(&command, &mut buffer, &mut |action| {
+        let mut emit = |action| {
             messages.emit(&mut out, action);
-        }) {
+        };
+        let action = match &mut interactive {
+            Some(global) => global.run(&command, &mut buffer, &mut emit),
+            None => dispatch(&command, &mut buffer, &mut emit),
+        };
+        // A command that fails ends the `G`, and so does the warning about
+        // unsaved changes.
+        if action.failed() || matches!(action, Action::Quit | Action::EditModified(_)) {
+            interactive = None;
+            buffer.clear_marks();
+        }
+        let action = match action {
             Action::EditModified(args) if modified_warned => run_edit(&mut buffer, &args),
             other => other,
         };
@@ -246,6 +283,10 @@ fn run_repl(options: &Options) -> ExitCode {
                 text_input = Some(input);
                 modified_warned = false;
             }
+            Action::EnterInteractive(global) => {
+                interactive = Some(global);
+                modified_warned = false;
+            }
             Action::Done => {
                 modified_warned = false;
             }
@@ -272,6 +313,7 @@ enum Action {
     /// warns the first time and runs the edit the second.
     EditModified(String),
     EnterInputMode(TextInput),
+    EnterInteractive(Interactive),
     Done,
     /// Output the user asked for, such as the lines `p` prints.
     Print(String),
@@ -542,6 +584,8 @@ fn run_addressed(
         'r' => run_read(spec, buf, args),
         'g' => run_global(spec, buf, args, false, emit),
         'v' => run_global(spec, buf, args, true, emit),
+        'G' => run_interactive_global(spec, buf, args, false),
+        'V' => run_interactive_global(spec, buf, args, true),
         's' => run_substitute(spec, buf, args),
         '!' => run_shell(buf, args),
         'w' => match args.strip_prefix('q') {
@@ -653,57 +697,18 @@ fn run_global(
     invert: bool,
     emit: &mut dyn FnMut(Action),
 ) -> Action {
-    let args_bytes = args.as_bytes();
-    if args_bytes.is_empty() {
-        return Action::Error("no delimiter".to_string());
-    }
-
-    let delim = args_bytes[0];
-    if !valid_delimiter(delim) {
-        return Action::Error("invalid delimiter".to_string());
-    }
-    let after_delim = &args_bytes[1..];
-
-    let (pattern, rest) = match bre::scan_pattern(after_delim, delim) {
-        Some(r) => r,
-        // Without the closing delimiter, the command is `p`.
-        None if !after_delim.contains(&b'\n') => (after_delim.to_vec(), &[][..]),
-        None => return Action::Error("unterminated pattern".to_string()),
+    let (pattern, list) = match split_global(args) {
+        Ok(parts) => parts,
+        Err(e) => return Action::Error(e),
     };
-
-    let list = std::str::from_utf8(rest).unwrap_or_default();
     // Refuse a list that cannot run before moving dot or changing a line.
     let steps = match parse_command_list(list) {
         Ok(steps) => steps,
         Err(e) => return Action::Error(e),
     };
 
-    let range = match spec.resolve_or_whole(buf) {
-        Ok(r) => r,
-        Err(e) => return Action::Error(e),
-    };
-
-    let re = match buf.recall_pattern(&pattern) {
-        Ok(re) => re,
-        Err(e) => return Action::Error(e),
-    };
-
-    // Mark every matching line, then visit the marks. A mark belongs to
-    // its line, so a command that inserts, deletes or moves other lines
-    // leaves it in place. A line that a command moves or changes loses
-    // its mark and is not visited, as in ed.
-    buf.clear_marks();
-    buf.forget_undo();
-    for n in range.start..=range.end {
-        let line = buf.line(n).unwrap_or_default();
-        match re.find(line.as_bytes()) {
-            Ok(found) if found.is_some() != invert => buf.set_mark(n, true),
-            Ok(_) => {}
-            Err(e) => {
-                buf.clear_marks();
-                return Action::Error(e);
-            }
-        }
+    if let Err(e) = mark_matches(spec, buf, &pattern, invert) {
+        return Action::Error(e);
     }
 
     // A plain `d` deletes only the marked lines, so delete them bottom
@@ -743,6 +748,95 @@ fn run_global(
         }
     }
     Action::Done
+}
+
+/// Split the arguments of a global command into its pattern and what
+/// follows it.
+fn split_global(args: &str) -> Result<(Vec<u8>, &str), String> {
+    let Some((&delim, after_delim)) = args.as_bytes().split_first() else {
+        return Err("no delimiter".to_string());
+    };
+    if !valid_delimiter(delim) {
+        return Err("invalid delimiter".to_string());
+    }
+    match bre::scan_pattern(after_delim, delim) {
+        Some((pattern, rest)) => Ok((pattern, std::str::from_utf8(rest).unwrap_or_default())),
+        // The closing delimiter can be left out if nothing follows it.
+        None if !after_delim.contains(&b'\n') => Ok((after_delim.to_vec(), "")),
+        None => Err("unterminated pattern".to_string()),
+    }
+}
+
+/// Mark every line that matches, or with `invert` every line that does
+/// not, for the caller to visit. A mark belongs to its line, so a command
+/// that inserts, deletes or moves other lines leaves it in place. A line
+/// that a command moves or changes loses its mark and is not visited, as
+/// in ed.
+fn mark_matches(spec: &Spec, buf: &mut Buffer, pattern: &[u8], invert: bool) -> Result<(), String> {
+    let range = spec.resolve_or_whole(buf)?;
+    let re = buf.recall_pattern(pattern)?;
+    buf.clear_marks();
+    buf.forget_undo();
+    for n in range.start..=range.end {
+        let line = buf.line(n).unwrap_or_default();
+        match re.find(line.as_bytes()) {
+            Ok(found) if found.is_some() != invert => buf.set_mark(n, true),
+            Ok(_) => {}
+            Err(e) => {
+                buf.clear_marks();
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `G` and `V`: mark the lines, and leave it to the main loop to visit
+/// them, since each one takes a command from the input.
+fn run_interactive_global(spec: &Spec, buf: &mut Buffer, args: &str, invert: bool) -> Action {
+    let (pattern, suffix) = match split_global(args) {
+        Ok(parts) => parts,
+        Err(e) => return Action::Error(e),
+    };
+    let Some(print) = PrintMode::parse(if suffix.is_empty() { "p" } else { suffix }) else {
+        return Action::Error(format!("unknown suffix: {suffix}"));
+    };
+    match mark_matches(spec, buf, &pattern, invert) {
+        Ok(()) => Action::EnterInteractive(Interactive { print, last: None }),
+        Err(e) => Action::Error(e),
+    }
+}
+
+/// A `G` or `V` that is visiting its lines.
+struct Interactive {
+    print: PrintMode,
+    /// The last command run, which `&` repeats.
+    last: Option<String>,
+}
+
+impl Interactive {
+    /// Run the command given for one line. Everything the `G` does is
+    /// undone at once, so this does not begin a command of its own.
+    fn run(&mut self, command: &str, buf: &mut Buffer, emit: &mut dyn FnMut(Action)) -> Action {
+        let command = match (command, self.last.take()) {
+            ("", last) => {
+                self.last = last;
+                return Action::Done;
+            }
+            ("&", Some(last)) => last,
+            ("&", None) => return Action::Error("no previous command".to_string()),
+            _ => command.to_string(),
+        };
+        if let Some(name) = refused_in_interactive(&command) {
+            return Action::Error(format!("cannot use {name} inside G or V"));
+        }
+        let action = run_command(&command, buf, emit);
+        self.last = Some(command);
+        match action {
+            Action::NothingSubstituted => Action::Done,
+            action => action,
+        }
+    }
 }
 
 /// The text that `a`, `i` or `c` reads. Each line goes after the current one.
@@ -868,10 +962,23 @@ fn refused_in_global(command: &str) -> Option<&str> {
         _ => {}
     }
     match split_command(command)? {
-        ('g' | 'v' | 'e' | 'E' | '!', _) => Some(&command[..1]),
+        ('g' | 'G' | 'v' | 'V' | 'e' | 'E' | '!', _) => Some(&command[..1]),
         ('w', args) if args.starts_with('q') => Some("wq"),
         _ => None,
     }
+}
+
+/// The name of a command that `G` and `V` do not run: one that reads text
+/// or is itself global.
+fn refused_in_interactive(command: &str) -> Option<&str> {
+    let (_, rest) = Spec::parse(command.trim_start()).ok()?;
+    let (command, _) = split_print_suffix(rest);
+    if matches!(command, "a" | "append" | "i" | "insert" | "c" | "change") {
+        return Some(command);
+    }
+    command
+        .starts_with(['g', 'G', 'v', 'V'])
+        .then(|| &command[..1])
 }
 
 /// True if `line` goes on to the next one: it is a `g`, `v` or `s` that
@@ -904,6 +1011,9 @@ ved commands (addresses shown in brackets are optional):
   [1,$]g/re/cmds        Global: run commands on lines matching regex
   [1,$]v/re/cmds        Inverse global: run commands on lines NOT matching regex
                         End every line of cmds but the last with \\.
+  [1,$]G/re/            Print each line matching regex and read a command to run there.
+                        Enter skips the line, & repeats the last command.
+  [1,$]V/re/            The same for lines NOT matching regex
   [1,$]w, write [file]  Write the addressed lines to file
   [1,$]wq [file]        Write, then quit
   [$]r, read [file]     Read file in after the addressed line

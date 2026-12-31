@@ -130,9 +130,22 @@ The
 that ends the text can be left out at the end of the list.
 A selected line that an earlier step moves or changes is not visited.
 The list cannot include
-.BR g ", " v ", " u ,
+.BR g ", " G ", " v ", " V ", " u ,
 or a command that quits or edits another file; it is checked before
 anything is changed.
+.TP
+.BR G/pattern/ " and " V/pattern/
+Print each line that matches or does not match the pattern, respectively,
+and read one command to run there.
+An empty line skips the line, and
+.B &
+repeats the last command given.
+A command that fails ends the
+.B G
+or
+.BR V .
+The command cannot be
+.BR a ", " i ", " c ", " g ", " G ", " v " or " V .
 .TP
 .BR "w " \fI[file]\fP ", " "wq " \fI[file]\fP
 Write the selected lines (the whole buffer by default).
@@ -171,14 +184,9 @@ Undo the last command that changed the buffer, or redo it if
 .B u
 was the last such command.
 Everything a
-.B g
-or
-.B v
+.BR g ", " G ", " v " or " V
 command did is undone at once.
-After a
-.B g
-or
-.B v
+After one
 that changed nothing, there is nothing to undo.
 .TP
 .B =
@@ -238,10 +246,6 @@ Long command names such as
 and
 .B quit
 are extensions.
-.IP \(bu 2
-The POSIX commands for interactive global editing
-.RB ( G " and " V )
-are not implemented.
 .IP \(bu 2
 Basic regular expressions are supported in full, but a pattern with
 backreferences that would take too long to match is an error.
