@@ -701,3 +701,59 @@ fn a_shell_command_can_quote_its_program_and_its_arguments() {
     let r = run(&["-s"], "a\nb\n", &script);
     assert_eq!(r.stdout.replace('\r', ""), "b\n");
 }
+
+#[test]
+fn a_mark_stays_with_its_line() {
+    let r = run(
+        &["-s"],
+        "one\ntwo\nthree\nfour\n",
+        "2ka\n1i\nnew\n.\n'an\n1d\n'an\n'a+1n\n'a,$n\n'am$\n'an\n1m'a\n'an\nQ\n",
+    );
+    assert_eq!(
+        r.stdout,
+        "3\ttwo\n2\ttwo\n3\tthree\n2\ttwo\n3\tthree\n4\tfour\n4\ttwo\n3\ttwo\n"
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn k_marks_the_current_line_by_default_and_does_not_move_it() {
+    let r = run(
+        &["-s"],
+        "one\ntwo\nthree\n",
+        "1\nkap\n2,3kb\n.=\n'bn\n1kb\n'bn\nq\n",
+    );
+    assert_eq!(r.stdout, "one\none\n1\n3\tthree\n1\tone\n");
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn a_mark_is_lost_with_its_line_and_undo_restores_it() {
+    for change in ["2d", "2s/w/W/", "2c\nX\n.", "2,3j"] {
+        let script = format!("2ka\n{change}\n'an\nu\n'an\nQ\n");
+        let r = run(&["-s"], "one\ntwo\nthree\n", &script);
+        assert_eq!(
+            r.stdout.replace("tWo\n", ""),
+            "? no line is marked a\n2\ttwo\n",
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_mark_is_an_error() {
+    let r = run(&["-s"], "one\n", "k\nkA\nkax\n0ka\n'\n'A\n'ap\n");
+    assert_eq!(
+        r.stdout,
+        "? k needs a letter from a to z\n? k needs a letter from a to z\n\
+         ? unknown suffix: x\n? invalid address\n\
+         ? ' needs a mark, a letter from a to z\n? ' needs a mark, a letter from a to z\n\
+         ? no line is marked a\n"
+    );
+}
+
+#[test]
+fn a_mark_does_not_survive_another_file() {
+    let r = run(&["-s"], "one\n", "1ka\ne\n'ap\n");
+    assert_eq!(r.stdout, "? no line is marked a\n");
+}

@@ -22,6 +22,7 @@
 //   2;+1      as with a comma, but line 2 becomes the current line before
 //             the second address is worked out
 //   1,2,3     only the last two addresses count: 2,3
+//   'x        the line that `kx` marked
 //   /foo/     next line matching foo, searching forward with wraparound
 //   ?foo?     next line matching foo, searching backward with wraparound
 //   // or ??  the same searches with the last pattern used
@@ -46,6 +47,7 @@ enum Base {
     Number(isize),
     Current,
     Last,
+    Mark(char),
     Search { pattern: Vec<u8>, forward: bool },
 }
 
@@ -253,6 +255,12 @@ fn parse_base(input: &str) -> Result<(Option<Base>, &str), String> {
             let (digits, rest) = take_digits(input);
             Ok((Some(Base::Number(parse_number(digits)?)), rest))
         }
+        b'\'' => {
+            let mut chars = input[1..].chars();
+            let letter = chars.next().filter(char::is_ascii_lowercase);
+            let letter = letter.ok_or("' needs a mark, a letter from a to z")?;
+            Ok((Some(Base::Mark(letter)), chars.as_str()))
+        }
         b'/' | b'?' => {
             let forward = first == b'/';
             let (pattern, rest) = scan_search_pattern(&input[1..], first);
@@ -300,6 +308,10 @@ fn resolve_one(address: &Address, current: isize, buf: &mut Buffer) -> Result<is
         Base::Number(n) => *n,
         Base::Current => current,
         Base::Last => buf.len() as isize,
+        Base::Mark(letter) => {
+            buf.line_with_letter(*letter)
+                .ok_or_else(|| format!("no line is marked {letter}"))? as isize
+        }
         Base::Search { pattern, forward } => search(pattern, *forward, current, buf)? as isize,
     };
     base.checked_add(address.offset)

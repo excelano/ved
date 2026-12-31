@@ -548,6 +548,7 @@ fn run_addressed(
             }
             _ => run_write(spec, buf, args),
         },
+        'k' => run_mark(spec, buf, args),
         'm' => run_move(spec, buf, args),
         't' => run_transfer(spec, buf, args),
         _ => Action::Error(format!("unknown command: {rest}")),
@@ -887,6 +888,7 @@ ved commands (addresses shown in brackets are optional):
   [.,.]n, number        Print with line numbers
   [.,.]l, list          Print with \\t-style escapes and \\NNN octal, ending $
   [.,.+1]j, join        Join the addressed lines into one (default: . and next)
+  [.]kx                 Mark the addressed line with the letter x, for 'x
   [.,.]m DEST           Move the addressed lines to after DEST (0 = top)
   [.,.]t DEST           Copy the addressed lines to after DEST (0 = top)
   [.,.]s/re/new/[g]     Substitute: replace regex match in addressed lines
@@ -913,7 +915,8 @@ ved commands (addresses shown in brackets are optional):
 
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),
            2,5 (lines 2 to 5), 2;+3 (the same, but counting from line 2)
-           /re/ (next matching line), ?re? (previous matching line)
+           'x (the line marked x), /re/ (next matching line),
+           ?re? (previous matching line)
            Any address can take offsets: $-5, /re/+1
 Regex: an empty one repeats the last one used, as in s//new/
        . (any char), * (zero or more), ^ $ (anchors), [abc] [^abc] [a-z] (classes)
@@ -970,6 +973,26 @@ fn run_join(spec: &Spec, buf: &mut Buffer) -> Action {
         "joined {count} lines ({}-{}) into line {}",
         range.start, range.end, range.start
     ))
+}
+
+/// Mark the addressed line with a letter, which `'x` then addresses.
+/// The current line stays as it is.
+fn run_mark(spec: &Spec, buf: &mut Buffer, args: &str) -> Action {
+    let mut chars = args.chars();
+    let Some(letter) = chars.next().filter(char::is_ascii_lowercase) else {
+        return Action::Error("k needs a letter from a to z".to_string());
+    };
+    let rest = chars.as_str();
+    let suffix = PrintMode::parse(rest);
+    if suffix.is_none() && !rest.is_empty() {
+        return Action::Error(format!("unknown suffix: {rest}"));
+    }
+    let range = match spec.resolve(buf) {
+        Ok(r) => r,
+        Err(e) => return Action::Error(e),
+    };
+    buf.set_letter(letter, range.end);
+    print_after(Action::Done, suffix, buf)
 }
 
 /// Parse the destination of `m` or `t` and the print suffix after it.

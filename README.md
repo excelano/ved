@@ -103,6 +103,7 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `[.,.]n` | `number` | Print with line numbers |
 | `[.,.]l` | `list` | Print with `\t`-style escapes and other non-printing bytes as `\NNN` octal, ending `$`, folding long lines |
 | `[.,.+1]j` | `join` | Join the addressed lines into one (default: `.` and next) |
+| `[.]kx` | | Mark the addressed line with the letter `x` (`a` to `z`), for the address `'x` |
 | `[.,.]m DEST` | | Move the addressed lines to after DEST (0 = top) |
 | `[.,.]t DEST` | | Copy the addressed lines to after DEST (0 = top) |
 | `[.,.]s/re/new/[g]` | | Substitute: replace regex matches in addressed lines |
@@ -156,6 +157,7 @@ Addresses specify which lines a command operates on. Most commands default to th
 | `2,` / `,7` / `;7` | Short for `2,2`, `1,7` and `.,7` |
 | `/re/;+3` | Like a comma, but line `/re/` becomes the current line first, so `+3` counts from it |
 | `1,2,3` | Only the last two addresses count: `2,3` |
+| `'x` | The line marked with `kx` |
 | `/re/` | Next line matching `re`, searching forward (wraps at the end) |
 | `?re?` | Next line matching `re`, searching backward (wraps at the start) |
 

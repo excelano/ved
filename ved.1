@@ -108,6 +108,15 @@ Add
 after the final delimiter to replace all matches on those lines.
 A backslash followed by a newline in the replacement splits the line.
 .TP
+.BI k x
+Mark the addressed line with a lowercase letter, leaving the current line
+as it is.
+.BI ' x
+is then the address of that line, wherever it moves.
+The mark is lost when the line is changed or deleted, and
+.B u
+restores it.
+.TP
 .BR g/pattern/commands " and " v/pattern/commands
 Run commands on each line that matches or does not match the pattern,
 respectively.
@@ -216,9 +225,7 @@ and
 .B quit
 are extensions.
 .IP \(bu 2
-The POSIX commands for setting marks
-.RB ( k ),
-showing or changing the remembered filename
+The POSIX commands for showing or changing the remembered filename
 .RB ( f ),
 toggling the prompt
 .RB ( P ),
@@ -226,7 +233,6 @@ and interactive global editing
 .RB ( G " and " V )
 are not implemented.
 .IP \(bu 2
-Mark addresses are not supported.
 Basic regular expressions are supported in full, but a pattern with
 backreferences that would take too long to match is an error.
 The GNU extensions

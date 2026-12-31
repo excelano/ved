@@ -18,6 +18,9 @@
 // number, so it moves when lines are inserted, deleted or moved above it
 // and disappears when its line is deleted, moved or changed.
 //
+// `k` marks a line with a letter by the line's id. An edit gives a changed
+// line a new id, so its mark is lost, and undo brings both back.
+//
 // `filename` remembers the last filename used by `w`, so a bare `w`
 // after `w foo.txt` writes back to foo.txt. Slice 11 will also set
 // this when ved is invoked with a filename argument.
@@ -26,6 +29,7 @@
 // Built with AI assistance (Claude, Anthropic)
 
 use crate::bre::Regex;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -39,6 +43,8 @@ pub struct Substitution {
 #[derive(Clone)]
 struct Line {
     text: String,
+    /// What a `k` mark refers to.
+    id: u64,
     marked: bool,
 }
 
@@ -63,6 +69,9 @@ pub struct Buffer {
     // No line before this 0-indexed position is marked, so take_mark
     // can start its search here instead of at the top.
     first_mark: usize,
+    next_id: u64,
+    // The id of the line `k` marked with each letter.
+    letters: HashMap<char, u64>,
     current: usize, // 0 means empty buffer / before-first-line
     modified: bool,
     filename: Option<String>,
@@ -85,6 +94,8 @@ impl Buffer {
         Self {
             lines: Vec::new(),
             first_mark: 0,
+            next_id: 0,
+            letters: HashMap::new(),
             current: 0,
             modified: false,
             filename: None,
@@ -174,12 +185,29 @@ impl Buffer {
     /// you run `a` on an empty buffer). Updates current to the
     /// newly inserted line.
     pub fn append_after(&mut self, after: usize, line: String) {
-        let line = Line {
-            text: line,
-            marked: false,
-        };
+        let line = self.new_line(line);
         self.splice(after, 0, vec![line]);
         self.current = after + 1;
+    }
+
+    fn new_line(&mut self, text: String) -> Line {
+        self.next_id += 1;
+        Line {
+            text,
+            id: self.next_id,
+            marked: false,
+        }
+    }
+
+    /// Mark line `n` with `letter`, which takes it off any other line.
+    pub fn set_letter(&mut self, letter: char, n: usize) {
+        self.letters.insert(letter, self.lines[n - 1].id);
+    }
+
+    /// The line `k` marked with `letter`, if it is still in the buffer.
+    pub fn line_with_letter(&self, letter: char) -> Option<usize> {
+        let id = self.letters.get(&letter)?;
+        self.lines.iter().position(|l| l.id == *id).map(|i| i + 1)
     }
 
     /// Fetch a line by 1-indexed position. Returns None if the
@@ -217,10 +245,7 @@ impl Buffer {
     /// Replace the content of 1-indexed line `n`, which clears its
     /// mark. Sets the buffer as modified. Panics if `n` is out of range.
     pub fn replace_line(&mut self, n: usize, content: String) {
-        let line = Line {
-            text: content,
-            marked: false,
-        };
+        let line = self.new_line(content);
         self.splice(n - 1, 1, vec![line]);
     }
 
