@@ -105,9 +105,8 @@ fn print_usage() {
 /// *input mode* (entered by `a`) every input line goes verbatim
 /// into the buffer until the user types a single `.` on a line.
 fn run_repl(options: &Options) -> ExitCode {
-    let prompt = options.prompt.as_deref();
     let filename = options.filename.as_deref();
-    let mut messages = Messages::new(options.silent);
+    let mut messages = Messages::new(options);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -149,8 +148,8 @@ fn run_repl(options: &Options) -> ExitCode {
         // ed shows the prompt only in command mode, never in input
         // mode — input mode is meant to feel like raw typing.
         if text_input.is_none()
-            && let Some(p) = prompt
-            && (write!(out, "{p}").is_err() || out.flush().is_err())
+            && messages.prompting
+            && (write!(out, "{}", messages.prompt).is_err() || out.flush().is_err())
         {
             return ExitCode::FAILURE;
         }
@@ -288,22 +287,28 @@ enum Action {
     NothingSubstituted,
     ExplainLastError,
     ToggleErrorExplanations,
+    TogglePrompt,
 }
 
 /// What ved prints and how: `-s` silences confirmations, `H` turns
-/// error explanations off and on, and `h` explains the last error.
+/// error explanations off and on, `h` explains the last error, and `P`
+/// turns the prompt on and off.
 struct Messages {
     silent: bool,
     explain_errors: bool,
     last_error: Option<String>,
+    prompt: String,
+    prompting: bool,
 }
 
 impl Messages {
-    fn new(silent: bool) -> Self {
+    fn new(options: &Options) -> Self {
         Self {
-            silent,
+            silent: options.silent,
             explain_errors: true,
             last_error: None,
+            prompt: options.prompt.clone().unwrap_or_else(|| "*".to_string()),
+            prompting: options.prompt.is_some(),
         }
     }
 
@@ -343,6 +348,7 @@ impl Messages {
                     self.explain_last_error(out);
                 }
             }
+            Action::TogglePrompt => self.prompting = !self.prompting,
             Action::Batch(actions) => {
                 return actions
                     .into_iter()
@@ -497,6 +503,7 @@ fn run_addressed(
         }
         "h" => return Action::ExplainLastError,
         "H" => return Action::ToggleErrorExplanations,
+        "P" => return Action::TogglePrompt,
         "help" => return run_help(),
         "u" | "undo" => {
             return if buf.undo() {
@@ -564,7 +571,7 @@ fn without_addresses(command: &str) -> Option<&str> {
     let name = command.split_whitespace().next()?;
     matches!(
         name,
-        "e" | "edit" | "E" | "f" | "h" | "H" | "help" | "q" | "quit" | "Q" | "u" | "undo"
+        "e" | "edit" | "E" | "f" | "h" | "H" | "help" | "P" | "q" | "quit" | "Q" | "u" | "undo"
     )
     .then_some(name)
 }
@@ -572,7 +579,7 @@ fn without_addresses(command: &str) -> Option<&str> {
 /// Split the `p`, `n` or `l` suffix off a command that takes no arguments:
 /// `dp` is `d`, then `p`.
 fn split_print_suffix(command: &str) -> (&str, Option<PrintMode>) {
-    if command.starts_with(['a', 'c', 'd', 'h', 'H', 'i', 'j', 'u', '='])
+    if command.starts_with(['a', 'c', 'd', 'h', 'H', 'i', 'j', 'P', 'u', '='])
         && let Some(mode) = PrintMode::parse(&command[1..])
     {
         return (&command[..1], Some(mode));
@@ -913,6 +920,7 @@ ved commands (addresses shown in brackets are optional):
   p, n or l after a command prints the current line when it is done, as in 2dp
   h                     Explain the last error
   H                     Turn error explanations off or on
+  P                     Turn the command prompt on or off
   help                  Show this help
 
 Addresses: 1 (line 1), $ (last), . (current), +N/-N (relative), , (all), ; (current to end),

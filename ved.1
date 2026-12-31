@@ -214,6 +214,14 @@ Explain the last error, or turn error explanations off or on.
 With explanations off, an error prints only
 .BR ? .
 .TP
+.B P
+Turn the command prompt on or off.
+It is the string given with
+.BR \-p ,
+or
+.B *
+without one.
+.TP
 .B help
 Show the command reference.
 .SH STANDARDS CONFORMANCE
@@ -231,9 +239,7 @@ and
 .B quit
 are extensions.
 .IP \(bu 2
-The POSIX commands for toggling the prompt
-.RB ( P ),
-and interactive global editing
+The POSIX commands for interactive global editing
 .RB ( G " and " V )
 are not implemented.
 .IP \(bu 2

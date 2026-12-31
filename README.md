@@ -68,7 +68,7 @@ To run without installing:
 cargo run -- -p '* '
 ```
 
-The `--` separates cargo's flags from ved's. `-p '* '` sets the command prompt (ed has no prompt by default).
+The `--` separates cargo's flags from ved's. `-p '* '` sets the command prompt (ed has no prompt by default). `P` turns the prompt on and off during a session, and shows `*` if there was no `-p`.
 
 ## Quick start
 
@@ -123,6 +123,7 @@ ved prints the file's size when it opens it, confirms each change, and says how 
 | `!command` | | Run a shell command (`!!` repeats the last one) |
 | `h` | | Explain the last error |
 | `H` | | Turn error explanations off or on; off prints a bare `?`, as ed does |
+| `P` | | Turn the command prompt on or off |
 | | `help` | Print the command reference |
 
 `g` and `v` can run several commands on each line. End every line but the last with a backslash, including the text that `a`, `i` and `c` enter:

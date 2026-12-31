@@ -790,3 +790,11 @@ fn f_without_a_filename_is_an_error() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(out.stdout, b"? no current filename\na\n");
 }
+
+#[test]
+fn p_turns_the_prompt_on_and_off() {
+    let r = run(&["-s"], "one\n", "p\nP\np\nPp\np\nQ\n");
+    assert_eq!(r.stdout, "one\n*one\n*one\none\n");
+    let r = run(&["-s", "-p", "> "], "one\n", "p\nP\np\nP\n1P\nQ\n");
+    assert_eq!(r.stdout, "> one\n> one\n> ? P takes no address\n> ");
+}
