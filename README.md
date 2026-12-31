@@ -46,7 +46,7 @@ There is no Homebrew formula and no macOS download. If you installed ved from th
 
 ### Build from source
 
-ved requires only a Rust toolchain at least as new as the `rust-version` in `Cargo.toml`. No external crates, no C dependencies, no runtime.
+ved requires only a Rust toolchain at least as new as the `rust-version` in `Cargo.toml`. No external crates, no added C dependencies, no runtime.
 
 ```sh
 cd ved
@@ -221,7 +221,7 @@ without taking over the screen or disturbing your scrollback.
 
 ## Implementation
 
-Pure-stdlib Rust, one module per concern. Zero dependencies, no external crates, no C.
+Pure-stdlib Rust, one module per concern. Zero dependencies, no external crates, no C of its own: catching a signal calls the C library that Rust already links.
 
 ### Limitations
 

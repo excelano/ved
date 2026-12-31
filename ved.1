@@ -213,9 +213,8 @@ Sending the buffer to a command does not count as saving it.
 A command that fails is reported, but is not an error.
 A script can run shell commands too, so read a script from someone else
 before running it.
-An interrupt meant for the command also ends
-.BR ved ,
-and unsaved changes are lost.
+An interrupt while the command runs stops the command and not
+.BR ved .
 .TP
 .BR h ", " H
 Explain the last error, or turn error explanations off or on.
@@ -265,6 +264,18 @@ GNU
 accepts it.
 .IP \(bu 2
 Input files must be UTF-8.
+.SH SIGNALS
+At a terminal, an interrupt (Ctrl-C) drops the line being typed and returns to
+command mode. Lines already entered with
+.BR a ", " i " or " c
+stay in the buffer. In a script, an interrupt ends
+.BR ved .
+.PP
+When the terminal closes, unsaved changes are written to
+.I ed.hup
+in the current directory, or in the home directory if that fails, and
+.B ved
+exits. The file being edited is left as it was. Windows has neither.
 .SH EXIT STATUS
 .TP
 .B 0

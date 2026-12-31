@@ -869,3 +869,74 @@ fn an_interactive_global_shows_no_prompt_and_cannot_nest() {
     let r = run(&["-s", "-p", "*"], O_LINES, "4,5G/o/\n\ng/o/G/x/\nQ\n");
     assert_eq!(r.stdout, "*four\n*? cannot use G inside g or v\n*");
 }
+
+/// Send ved a hangup once it has carried out `script`, with its input still
+/// open.
+#[cfg(unix)]
+fn hang_up(dir: &Path, script: &str) -> Output {
+    use std::io::Read;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ved"))
+        .args(["f.txt"])
+        .current_dir(dir)
+        .env("HOME", dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(format!("{script}!echo ready\n").as_bytes())
+        .unwrap();
+    let mut said = String::new();
+    let mut output = child.stdout.take().unwrap();
+    while !said.contains("ready\n!") {
+        let mut byte = [0];
+        assert_eq!(output.read(&mut byte).unwrap(), 1, "ved ended: {said}");
+        said.push(byte[0] as char);
+    }
+    Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let ended = child.wait_with_output().unwrap();
+    drop(input);
+    ended
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hangup_saves_unsaved_changes_beside_the_file() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+    let ended = hang_up(&dir, "a\ntwo\n.\n");
+    assert_eq!(ended.status.code(), Some(0));
+    let kept = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(kept("ed.hup"), "one\ntwo\n");
+    assert_eq!(kept("f.txt"), "one\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hangup_saves_to_the_home_directory_where_the_current_one_cannot_be_written() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+    // A directory of the name stands in for one that cannot be written, which
+    // root always can.
+    std::fs::create_dir(dir.join("ed.hup")).unwrap();
+    std::fs::create_dir(dir.join("home")).unwrap();
+    hang_up(&dir, "a\ntwo\n.\n");
+    let kept = std::fs::read_to_string(dir.join("home/ed.hup")).unwrap();
+    assert_eq!(kept, "one\ntwo\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hangup_with_nothing_unsaved_writes_nothing() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+    hang_up(&dir, "1p\n");
+    assert!(!dir.join("ed.hup").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

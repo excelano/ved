@@ -11,11 +11,14 @@ mod bre;
 mod buffer;
 mod enc;
 mod shell;
+mod signals;
 
 use address::Spec;
 use buffer::{Buffer, Substitution};
+use signals::Input;
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -132,6 +135,8 @@ fn run_repl(options: &Options) -> ExitCode {
         }
     };
 
+    signals::catch();
+
     // If a filename was given on the command line, load it.
     if let Some(f) = filename {
         match load_file(f, &mut buffer) {
@@ -169,8 +174,20 @@ fn run_repl(options: &Options) -> ExitCode {
         }
 
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) if interactive.is_some() => {
+        match signals::read_line(&mut reader, &mut line) {
+            Ok(Input::HungUp) => return save_hangup(&buffer),
+            // The lines already entered stay, as in ed; the one being typed
+            // goes.
+            Ok(Input::Interrupted) => {
+                text_input = None;
+                interactive = None;
+                buffer.clear_marks();
+                messages.interrupted(&mut out);
+                modified_warned = false;
+                had_error = true;
+                continue;
+            }
+            Ok(Input::End) if interactive.is_some() => {
                 messages.emit(
                     &mut out,
                     Action::Error("unexpected end of input".to_string()),
@@ -180,7 +197,7 @@ fn run_repl(options: &Options) -> ExitCode {
                 buffer.clear_marks();
                 continue;
             }
-            Ok(0) => {
+            Ok(Input::End) => {
                 if let Some(input) = text_input.take() {
                     had_error |= messages.emit(&mut out, input.finish(&mut buffer));
                 }
@@ -192,7 +209,7 @@ fn run_repl(options: &Options) -> ExitCode {
                 }
                 return exit(had_error);
             }
-            Ok(_) => {}
+            Ok(Input::Line) => {}
             Err(e) => {
                 eprintln!("ved: read error: {e}");
                 return ExitCode::FAILURE;
@@ -215,11 +232,14 @@ fn run_repl(options: &Options) -> ExitCode {
 
         let mut command = trimmed.to_string();
         let mut cut_off = false;
-        while is_continued(&command) && !cut_off {
+        let mut interrupted = false;
+        while is_continued(&command) && !cut_off && !interrupted {
             line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => cut_off = true,
-                Ok(_) => {
+            match signals::read_line(&mut reader, &mut line) {
+                Ok(Input::HungUp) => return save_hangup(&buffer),
+                Ok(Input::Interrupted) => interrupted = true,
+                Ok(Input::End) => cut_off = true,
+                Ok(Input::Line) => {
                     command.push('\n');
                     command.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
                 }
@@ -229,11 +249,16 @@ fn run_repl(options: &Options) -> ExitCode {
                 }
             }
         }
-        if cut_off {
-            messages.emit(
-                &mut out,
-                Action::Error("unexpected end of input".to_string()),
-            );
+        if cut_off || interrupted {
+            if interrupted {
+                messages.interrupted(&mut out);
+                modified_warned = false;
+            } else {
+                messages.emit(
+                    &mut out,
+                    Action::Error("unexpected end of input".to_string()),
+                );
+            }
             had_error = true;
             interactive = None;
             buffer.clear_marks();
@@ -299,6 +324,31 @@ fn run_repl(options: &Options) -> ExitCode {
                 modified_warned = false;
             }
         }
+    }
+}
+
+/// Save unsaved changes when the terminal goes away: to `ed.hup` in the current
+/// directory, or in the home directory where that cannot be written, as ed does.
+fn save_hangup(buffer: &Buffer) -> ExitCode {
+    if !buffer.is_modified() || buffer.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    let mut text = String::new();
+    for n in 1..=buffer.len() {
+        if let Some(line) = buffer.line(n) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    let home = env::var_os("HOME").map(|home| PathBuf::from(home).join("ed.hup"));
+    let saved = [Some(PathBuf::from("ed.hup")), home]
+        .into_iter()
+        .flatten()
+        .any(|path| std::fs::write(path, &text).is_ok());
+    if saved {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -405,6 +455,12 @@ impl Messages {
         if let Some(msg) = &self.last_error {
             let _ = writeln!(out, "{msg}");
         }
+    }
+
+    /// Say that Ctrl-C ended what was being typed, on a line below its `^C`.
+    fn interrupted(&mut self, out: &mut impl Write) {
+        let _ = writeln!(out);
+        self.emit(out, Action::Error("interrupted".to_string()));
     }
 
     fn warn_modified(&mut self, out: &mut impl Write) {

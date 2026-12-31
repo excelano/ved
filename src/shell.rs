@@ -1,8 +1,8 @@
 // Shell commands: `!command`, and the `!command` that `e`, `r` and `w`
 // take in place of a file.
 //
-// The standard library has no signal handling, so an interrupt meant for
-// the command stops ved as well.
+// An interrupt at the terminal reaches the command and ved both. It is meant
+// for the command, so ved drops it once the command is done.
 //
 // Author: David M. Anderson
 // Built with AI assistance (Claude, Anthropic)
@@ -45,7 +45,9 @@ pub fn expand(
 
 /// Run `command` on the terminal.
 pub fn run(command: &str) -> Result<ExitStatus, String> {
-    shell(command).status().map_err(cannot_run)
+    let status = shell(command).status();
+    crate::signals::forget_interrupt();
+    status.map_err(cannot_run)
 }
 
 /// Run `command` and return what it prints.
@@ -53,8 +55,9 @@ pub fn read(command: &str) -> Result<(String, ExitStatus), String> {
     let output = shell(command)
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .output()
-        .map_err(cannot_run)?;
+        .output();
+    crate::signals::forget_interrupt();
+    let output = output.map_err(cannot_run)?;
     let text = String::from_utf8(output.stdout)
         .map_err(|_| "the command's output is not UTF-8".to_string())?;
     Ok((text, output.status))
@@ -70,7 +73,9 @@ pub fn write(command: &str, text: &str) -> Result<ExitStatus, String> {
         Some(mut stdin) => stdin.write_all(text.as_bytes()),
         None => Ok(()),
     };
-    let status = child.wait().map_err(cannot_run)?;
+    let status = child.wait();
+    crate::signals::forget_interrupt();
+    let status = status.map_err(cannot_run)?;
     match written {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => {
             Err(format!("cannot write to the command: {e}"))
